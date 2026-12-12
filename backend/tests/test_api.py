@@ -450,6 +450,9 @@ def test_missing_cover_not_refetched(client):
     assert c.get(url).status_code == 404
     assert len(calls) == n  # pas de nouvel essai avant le délai
     assert c.get("/api/covers/" + "0" * 24 + "-l.webp").status_code == 404  # inconnue
+    # la fiche ne pointe plus vers une jaquette connue comme introuvable
+    first = c.get("/api/books", params={"q": "camus"}).json()["books"][0]
+    assert first["cover_url"] is None and first["thumbnail_url"] is None
 
 
 def test_stats(client):

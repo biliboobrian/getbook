@@ -46,12 +46,15 @@ def _throttle(url: str) -> Throttle:
     return _throttles[host]
 
 
-def localize(book: Book) -> Book:
-    """Copie de la fiche dont les jaquettes pointent vers le cache local."""
+def localize(book: Book, missing: set[str] = frozenset()) -> Book:
+    """Copie de la fiche dont les jaquettes pointent vers le cache local ; sans jaquette
+    si elle est déjà connue comme introuvable (évite des 404 côté navigateur)."""
     urls = cover_urls(book)
     if not urls:
         return book
     h = cover_hash(urls)
+    if h in missing:
+        return book.model_copy(update={"cover_url": None, "thumbnail_url": None})
     return book.model_copy(update={"cover_url": f"/api/covers/{h}-l.webp",
                                    "thumbnail_url": f"/api/covers/{h}-s.webp"})
 

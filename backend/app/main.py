@@ -86,8 +86,8 @@ async def query_sources(
 
 async def respond(db: Database, books: list[Book]) -> list[Book]:
     """Fiches prêtes à renvoyer : jaquettes enregistrées puis pointant vers le cache local."""
-    await db.run(db.register_covers, books)
-    return [localize(b) for b in books]
+    missing = await db.run(db.register_covers, books)
+    return [localize(b, missing) for b in books]
 
 
 def search_key(q: str, lang: str | None, page: int, limit: int) -> str:

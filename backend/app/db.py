@@ -161,11 +161,20 @@ class Database:
                 (cover_hash(urls), json.dumps(urls), now),
             )
 
-    def register_covers(self, books: list[Book]) -> None:
+    def register_covers(self, books: list[Book]) -> set[str]:
         """Garantit que chaque jaquette annoncée est connue (ex. fiches servies depuis
-        le cache après un changement des fournisseurs de jaquettes)."""
+        le cache après un changement des fournisseurs de jaquettes). Renvoie les jaquettes
+        connues comme introuvables (pas de nouvel essai avant retry_at)."""
         now = time.time()
         self._tx(lambda: [self._register_cover(b, now) for b in books])
+        hashes = list({cover_hash(urls) for b in books if (urls := cover_urls(b))})
+        missing: set[str] = set()
+        for i in range(0, len(hashes), 500):
+            chunk = hashes[i:i + 500]
+            missing.update(r[0] for r in self.conn.execute(
+                f"SELECT hash FROM covers WHERE status = 'missing' AND retry_at > ? "
+                f"AND hash IN ({','.join('?' * len(chunk))})", (now, *chunk)))
+        return missing
 
     def save_books(self, books: list[Book], detail: bool = False) -> list[Book]:
         """Enregistre/enrichit les fiches ; renvoie les fiches fusionnées, sans doublons."""
