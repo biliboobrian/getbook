@@ -1,4 +1,6 @@
+import asyncio
 import html
+import logging
 import re
 import time
 from typing import Any
@@ -61,3 +63,56 @@ class TTLCache:
         if len(self.data) >= self.max_size:
             self.data.pop(next(iter(self.data)))
         self.data[key] = (time.monotonic() + self.ttl, value)
+
+
+class SourcePaused(Exception):
+    """Source mise en pause après des refus : on ne l'appelle pas pour l'instant."""
+
+    def __init__(self, source: str) -> None:
+        super().__init__(f"{source} en pause")
+        self.source = source
+
+
+class Throttle:
+    """Ménage un serveur externe : une requête à la fois, espacées d'au moins
+    `min_interval` s ; pause de `pause` s après un refus (connexion coupée, 429, 503)."""
+
+    def __init__(self, name: str, min_interval: float = 0.5, pause: float = 300) -> None:
+        self.name = name
+        self.min_interval = min_interval
+        self.pause_seconds = pause
+        self.lock = asyncio.Lock()
+        self.last_call = 0.0
+        self.paused_until = 0.0
+
+    def check(self) -> None:
+        if time.monotonic() < self.paused_until:
+            raise SourcePaused(self.name)
+
+    def pause(self) -> None:
+        self.paused_until = time.monotonic() + self.pause_seconds
+        logging.getLogger("getbook").warning("%s : refus, pause de %s s", self.name, self.pause_seconds)
+
+    def reset(self) -> None:
+        self.last_call = self.paused_until = 0.0
+
+    async def get(self, client, url: str, **kwargs):
+        """GET ménagé ; lève SourcePaused si la source est en pause."""
+        import httpx
+
+        self.check()
+        async with self.lock:
+            self.check()
+            wait = self.last_call + self.min_interval - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                resp = await client.get(url, **kwargs)
+            except (httpx.ConnectError, httpx.ReadError, httpx.ConnectTimeout):
+                self.pause()
+                raise
+            finally:
+                self.last_call = time.monotonic()
+        if resp.status_code in (429, 503):
+            self.pause()
+        return resp

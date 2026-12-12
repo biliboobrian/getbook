@@ -12,10 +12,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import get_settings
 from .fuzzy import rerank
-from .merge import merge
+from .merge import add_isbn_covers, merge
 from .models import Book, DescriptionResponse, SearchResponse
-from .sources import bnf, google, openlibrary
-from .utils import TTLCache, looks_like_isbn
+from .sources import bnf, google, openlibrary, sudoc, wikipedia
+from .utils import SourcePaused, TTLCache, looks_like_isbn
 
 log = logging.getLogger("getbook")
 settings = get_settings()
@@ -26,7 +26,7 @@ cache = TTLCache(settings.cache_ttl)
 async def lifespan(app: FastAPI):
     app.state.http = httpx.AsyncClient(
         timeout=settings.request_timeout,
-        headers={"User-Agent": settings.user_agent},
+        headers={"User-Agent": settings.full_user_agent},
         follow_redirects=True,
     )
     yield
@@ -44,18 +44,19 @@ async def health() -> dict[str, str]:
 async def query_sources(
     client: httpx.AsyncClient, q: str, isbn: str | None, lang: str | None, page: int, limit: int,
 ) -> tuple[list[list[Book]], list[str]]:
-    """Interroge les 3 sources en parallèle ; une source en panne n'empêche pas les autres."""
-    names = ["Google Books", "BnF", "Open Library"]
+    """Interroge les sources en parallèle ; une source en panne n'empêche pas les autres."""
+    names = ["Google Books", "BnF", "Sudoc", "Open Library"]
     results = await asyncio.gather(
         google.search(client, q, isbn, lang, page, limit, settings.google_books_api_key),
         bnf.search(client, q, isbn, lang, page, limit),
+        sudoc.search(client, q, isbn, page, limit),
         openlibrary.search(client, q, isbn, lang, page, limit),
         return_exceptions=True,
     )
     lists, errors = [], []
     for name, res in zip(names, results):
-        if isinstance(res, bnf.BnfPaused):
-            errors.append("BnF temporairement indisponible")
+        if isinstance(res, SourcePaused):
+            errors.append(f"{name} temporairement indisponible")
         elif isinstance(res, BaseException):
             log.warning("%s en erreur : %r", name, res)
             errors.append(f"{name} indisponible")
@@ -83,7 +84,7 @@ async def search_books(
     if not lists:
         raise HTTPException(status_code=502, detail="Aucune source disponible")
 
-    books = merge(*lists)
+    books = add_isbn_covers(merge(*lists))
     if not isbn:
         books = rerank(books, q)
     response = SearchResponse(query=q, books=books, errors=errors)
@@ -121,6 +122,7 @@ async def get_book(
         lists, errors = await query_sources(client, isbn, isbn, lang, 1, 5)
         merged = merge([book] if book else [], *lists)
         book = merged[0] if merged else book
+        add_isbn_covers([book] if book else [])
     if book is None:
         raise HTTPException(status_code=404, detail="Livre introuvable")
 
@@ -129,6 +131,14 @@ async def get_book(
             book.description = await openlibrary.work_description(client, book.openlibrary_work)
         except httpx.HTTPError:
             errors.append("Open Library indisponible")
+    if not book.description and settings.contact:
+        try:
+            if found := await wikipedia.summary(client, book, lang or "fr"):
+                book.description, url = found
+                book.sources.append("wikipedia")
+                book.links["wikipedia"] = url
+        except (httpx.HTTPError, SourcePaused) as exc:
+            log.warning("Wikipédia en erreur : %r", exc)
     if not errors:
         cache.set(key, book)
     return book

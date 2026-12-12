@@ -11,6 +11,13 @@ class Settings(BaseSettings):
     # Dossier du front compilé, servi à la racine (vide/absent en dev)
     static_dir: str = "static"
     user_agent: str = "getbook/0.1"
+    # Contact (e-mail ou URL) transmis aux sources dans l'en-tête User-Agent.
+    # Exigé par Wikipédia (sinon désactivée), apprécié par Open Library.
+    contact: str | None = None
+
+    @property
+    def full_user_agent(self) -> str:
+        return f"{self.user_agent} ({self.contact})" if self.contact else self.user_agent
 
 
 @lru_cache

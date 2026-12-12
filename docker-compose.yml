@@ -6,5 +6,6 @@ services:
     restart: unless-stopped
     environment:
       GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY:-}
+      CONTACT: ${CONTACT:-}
     ports:
       - "${PORT:-8080}:8000"

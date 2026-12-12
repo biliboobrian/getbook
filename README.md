@@ -2,7 +2,17 @@
 
 Application **PWA installable** de recherche de **métadonnées de livres** : titre, auteurs, jaquette, synopsis, éditeur, date, ISBN, pages, genres.
 
-Sources : **Google Books**, **BnF** (catalogue général, idéal pour les livres français et les nouveautés) et **Open Library**, interrogées en parallèle. Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur, puis chaque fiche est complétée par l'autre source.
+Sources, toutes via des API ouvertes, interrogées en parallèle :
+
+| Source | Apport |
+|---|---|
+| **Google Books** | large couverture, synopsis, jaquettes (clé API recommandée) |
+| **BnF** (catalogue général) | dépôt légal : tous les livres publiés en France, nouveautés comprises ; jaquettes |
+| **Sudoc** (ABES) | catalogue des bibliothèques universitaires ; souvent un résumé |
+| **Open Library** | couverture internationale, jaquettes (aussi par ISBN pour toutes les fiches) |
+| **Wikipédia** | synopsis complémentaire sur la page d'un livre (si `CONTACT` est défini) |
+
+Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur, chaque fiche étant complétée par les autres sources, puis reclassés par ressemblance avec la recherche. Les serveurs sont ménagés (requêtes espacées, pause de 5 min après un refus, cache d'1 h) : la BnF bloque temporairement les clients trop insistants.
 
 Une **seule image Docker** : l'API FastAPI sert à la fois `/api/*` et le front compilé à la racine.
 
@@ -31,6 +41,7 @@ services:
     restart: unless-stopped
     environment:
       GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY}
+      CONTACT: ${CONTACT}
     ports:
       - "8080:8000"
 ```
@@ -56,6 +67,7 @@ Si une source tombe, l'autre répond quand même (`errors` dans la réponse).
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `GOOGLE_BOOKS_API_KEY` | — | Clé Google Books. **Fortement recommandée** : sans clé, le quota anonyme est partagé et souvent épuisé (erreurs 429), seule Open Library répond alors |
+| `CONTACT` | — | E-mail ou URL de contact transmis aux sources (User-Agent). Obligatoire pour activer Wikipédia |
 | `CACHE_TTL` | `3600` | Durée du cache des recherches (s) ; ménage les sources, la BnF bloquant temporairement les clients trop insistants |
 | `REQUEST_TIMEOUT` | `10` | Timeout des appels aux sources (s) |
 | `PORT` | `8080` | Port exposé (docker-compose) |

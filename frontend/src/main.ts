@@ -16,7 +16,9 @@ const more = $<HTMLButtonElement>('#more')
 const installBtn = $<HTMLButtonElement>('#install-btn')
 const offline = $<HTMLParagraphElement>('#offline')
 
-const SOURCE_NAMES: Record<string, string> = { google_books: 'Google Books', bnf: 'BnF', openlibrary: 'Open Library' }
+const SOURCE_NAMES: Record<string, string> = {
+  google_books: 'Google Books', bnf: 'BnF', sudoc: 'Sudoc', openlibrary: 'Open Library', wikipedia: 'Wikipédia',
+}
 const LANG_NAMES: Record<string, string> = { fr: 'Français', en: 'Anglais', de: 'Allemand', es: 'Espagnol', it: 'Italien', pt: 'Portugais' }
 
 // --- Installation PWA ---

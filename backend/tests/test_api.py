@@ -39,6 +39,23 @@ BNF_XML = """<?xml version="1.0" encoding="UTF-8"?>
 </srw:recordData></srw:record></srw:records>
 </srw:searchRetrieveResponse>"""
 
+SUDOC_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<srw:searchRetrieveResponse xmlns:srw="http://www.loc.gov/zing/srw/">
+<srw:records><srw:record><srw:recordData>
+<record>
+  <controlfield tag="001">299338908</controlfield>
+  <datafield tag="010" ind1=" " ind2=" "><subfield code="a">978-2-2212-4362-6</subfield></datafield>
+  <datafield tag="101" ind1="0" ind2=" "><subfield code="a">fre</subfield></datafield>
+  <datafield tag="200" ind1="1" ind2=" "><subfield code="a">\x98Les \x9cévadées</subfield><subfield code="h">partie 1</subfield><subfield code="e">roman</subfield></datafield>
+  <datafield tag="214" ind1=" " ind2="0"><subfield code="a">Paris</subfield><subfield code="c">Robert Laffont</subfield><subfield code="c">Versilio</subfield><subfield code="d">DL 2026</subfield></datafield>
+  <datafield tag="215" ind1=" " ind2=" "><subfield code="a">1 volume (387 pages)</subfield></datafield>
+  <datafield tag="330" ind1=" " ind2=" "><subfield code="a">Jusqu'où est-on prêt à aller pour défendre notre liberté ?</subfield></datafield>
+  <datafield tag="608" ind1=" " ind2=" "><subfield code="a">Roman français</subfield></datafield>
+  <datafield tag="700" ind1=" " ind2="1"><subfield code="a">Lévy</subfield><subfield code="b">Marc</subfield></datafield>
+</record>
+</srw:recordData></srw:record></srw:records>
+</srw:searchRetrieveResponse>""".replace("\\x98", "\x98").replace("\\x9c", "\x9c")
+
 OPENLIB = {
     "docs": [
         {   # même livre (même ISBN) : doit être fusionné
@@ -50,18 +67,29 @@ OPENLIB = {
 }
 
 
-def handler_factory(google_status=200, ol_status=200, bnf_status=200):
+def handler_factory(google_status=200, ol_status=200, bnf_status=200, sudoc_status=200):
     def handler(req: httpx.Request) -> httpx.Response:
         if req.url.host == "www.googleapis.com":
             return httpx.Response(google_status, json=GOOGLE)
         if req.url.host == "catalogue.bnf.fr":
             return httpx.Response(bnf_status, content=BNF_XML.encode())
+        if req.url.host == "www.sudoc.abes.fr":
+            return httpx.Response(sudoc_status, content=SUDOC_XML.encode())
         if req.url.path == "/search.json":
             return httpx.Response(ol_status, json=OPENLIB)
         if req.url.path == "/works/OL1W.json":
             return httpx.Response(200, json={"description": {"value": "Un roman."}})
         return httpx.Response(404)
     return handler
+
+
+@pytest.fixture(autouse=True)
+def reset_throttles():
+    from app.sources import bnf, sudoc, wikipedia
+    for t in (bnf.throttle, sudoc.throttle, wikipedia.throttle):
+        t.reset()
+        t.min_interval = 0
+    yield
 
 
 @pytest.fixture
@@ -91,7 +119,7 @@ def test_search_merges_sources(client):
 
 def test_bnf_record(client):
     books = client().get("/api/books", params={"q": "evadees"}).json()["books"]
-    b = next(b for b in books if b["sources"] == ["bnf"])
+    b = next(b for b in books if "bnf" in b["sources"])
     assert b["authors"] == ["Marc Lévy"]
     assert b["publisher"] == "Robert Laffont / Versilio"
     assert b["published_date"] == "2026"
@@ -105,11 +133,11 @@ def test_search_partial_failure(client):
     r = client(google_status=503).get("/api/books", params={"q": "camus"})
     assert r.status_code == 200
     assert r.json()["errors"] == ["Google Books indisponible"]
-    assert len(r.json()["books"]) == 3
+    assert len(r.json()["books"]) == 3  # BnF + Sudoc (même ISBN, fusionnés) + 2 OL - 1 fusion
 
 
 def test_search_all_sources_down(client):
-    r = client(google_status=500, ol_status=500, bnf_status=500).get("/api/books", params={"q": "camus"})
+    r = client(google_status=500, ol_status=500, bnf_status=500, sudoc_status=500).get("/api/books", params={"q": "camus"})
     assert r.status_code == 502
 
 
@@ -181,16 +209,7 @@ def test_spa_fallback(tmp_path):
         assert c.get("/api/inconnu").status_code == 404
 
 
-@pytest.fixture
-def reset_bnf():
-    from app.sources import bnf
-    bnf.throttle.paused_until = 0.0
-    bnf.throttle.last_call = 0.0
-    yield bnf
-    bnf.throttle.paused_until = 0.0
-
-
-def test_bnf_paused_after_connection_refused(client, reset_bnf):
+def test_bnf_paused_after_connection_refused(client):
     calls = []
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -210,8 +229,7 @@ def test_bnf_paused_after_connection_refused(client, reset_bnf):
     assert r2["books"]  # les autres sources répondent toujours
 
 
-def test_bnf_tolerant_query_only_when_needed(client, reset_bnf):
-    reset_bnf.MIN_INTERVAL, old = 0, reset_bnf.MIN_INTERVAL
+def test_bnf_tolerant_query_only_when_needed(client):
     bnf_queries = []
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -226,4 +244,61 @@ def test_bnf_tolerant_query_only_when_needed(client, reset_bnf):
     main.cache.data.clear()
     c.get("/api/books", params={"q": "les évadée", "limit": 5})  # moins que la limite
     assert len(bnf_queries) == 3 and "evadee*" in bnf_queries[-1]
-    reset_bnf.MIN_INTERVAL = old
+
+
+
+def test_sudoc_record_and_merge_with_bnf(client):
+    books = client().get("/api/books", params={"q": "evadees"}).json()["books"]
+    levy = next(b for b in books if b["isbn_13"] == "9782221243626")
+    assert set(levy["sources"]) == {"bnf", "sudoc"}  # même ISBN : une seule fiche
+    assert levy["description"].startswith("Jusqu'où")  # résumé Sudoc
+    assert "sudoc" in levy["links"]
+
+
+def test_sudoc_parsing():
+    import xml.etree.ElementTree as ET
+    from app.sources.sudoc import build_query, parse_record
+
+    rec = next(e for e in ET.fromstring(SUDOC_XML.encode()).iter() if e.tag == "record")
+    b = parse_record(rec)
+    assert b.title == "Les évadées. Partie 1"
+    assert b.subtitle == "roman"
+    assert b.authors == ["Marc Lévy"]
+    assert b.publisher == "Robert Laffont / Versilio"
+    assert b.published_date == "2026"
+    assert b.page_count == 387 and b.language == "fr"
+    assert build_query("Les évadées levy", None) == "tou=evadee* and tou=levy* and tdo=b"
+    assert build_query("x", "9782221243626") == "isb=9782221243626"
+
+
+def test_isbn_cover_fallback():
+    from app.merge import add_isbn_covers
+    from app.models import Book
+
+    b = add_isbn_covers([Book(id="x", title="t", isbn_13="9782221243626")])[0]
+    assert b.cover_url == "https://covers.openlibrary.org/b/isbn/9782221243626-L.jpg?default=false"
+
+
+def test_wikipedia_summary():
+    import asyncio
+    from app.models import Book
+    from app.sources import wikipedia
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/w/api.php":
+            return httpx.Response(200, json={"query": {"search": [
+                {"title": "La Peste (Camus)"}, {"title": "L'Étranger"}]}})
+        if req.url.path.endswith("/L'%C3%89tranger") or "tranger" in req.url.path:
+            return httpx.Response(200, json={
+                "description": "roman d'Albert Camus", "extract": "L'Étranger est un roman d'Albert Camus.",
+                "content_urls": {"desktop": {"page": "https://fr.wikipedia.org/wiki/L%27%C3%89tranger"}}})
+        return httpx.Response(404)
+
+    book = Book(id="x", title="L'Étranger", authors=["Albert Camus"])
+    c = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    text, url = asyncio.run(wikipedia.summary(c, book, "fr"))
+    assert text.startswith("L'Étranger est un roman")
+    assert url.startswith("https://fr.wikipedia.org/wiki/")
+    # article sans rapport (pas un livre / mauvais auteur) : ignoré
+    other = Book(id="y", title="L'Étranger", authors=["Inconnu Dupont"])
+    assert asyncio.run(wikipedia.summary(c, other, "fr")) is None
