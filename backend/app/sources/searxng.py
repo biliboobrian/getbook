@@ -105,6 +105,14 @@ def blocked(url: str) -> bool:
     return any(b in host for b in BLOCKED)
 
 
+def allowed(url: str, profile: LinkProfile) -> bool:
+    """Site accepté : ni pirate, ni exclu, et dans les sites autorisés s'il y en a."""
+    host = _host(url)
+    if blocked(url) or _matches(host, profile.exclude_domains) is not None:
+        return False
+    return not profile.only_domains or _matches(host, profile.only_domains) is not None
+
+
 async def _search(client: httpx.AsyncClient, base_url: str, query: str, profile: LinkProfile,
                   lang: str) -> list[dict]:
     params = {"q": query, "format": "json", "categories": profile.categories or "general"}
@@ -142,8 +150,7 @@ async def run_profile(client: httpx.AsyncClient, base_url: str, book: Book, prof
                 continue
             runs[i].count = len(ans)
             raw += [(i, r) for r in ans]
-            if any(r.get("url") and not blocked(r["url"])
-                   and _matches(_host(r["url"]), profile.exclude_domains) is None
+            if any(r.get("url") and allowed(r["url"], profile)
                    and not too_short(duration(r), profile) for r in ans):
                 break
 
@@ -154,11 +161,9 @@ async def run_profile(client: httpx.AsyncClient, base_url: str, book: Book, prof
     out, seen, short = [], set(), 0
     for i, r in raw:  # requêtes dans l'ordre, puis rang SearXNG
         url = r.get("url")
-        if not url or url in seen or blocked(url):
+        if not url or url in seen or not allowed(url, profile):
             continue
         host = _host(url)
-        if _matches(host, profile.exclude_domains) is not None:
-            continue
         seen.add(url)
         minutes = duration(r)
         if too_short(minutes, profile):

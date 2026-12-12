@@ -17,6 +17,7 @@ interface LinkProfile {
   max_results: number
   prefer_domains: string[]
   exclude_domains: string[]
+  only_domains: string[]
   min_duration: number
   require_duration: boolean
 }
@@ -117,7 +118,7 @@ let selected: string | null = null // clé du type édité ; '' = nouveau
 const EMPTY: LinkProfile = {
   key: '', label: '', icon: '🔎', enabled: true, order: 10, queries: ['"{title}" {author} '],
   mode: 'all', language: 'auto', categories: 'general', engines: '', max_results: 15,
-  prefer_domains: [], exclude_domains: [], min_duration: 0, require_duration: false,
+  prefer_domains: [], exclude_domains: [], only_domains: [], min_duration: 0, require_duration: false,
 }
 
 async function start() {
@@ -179,6 +180,7 @@ function renderEditor() {
   const maxResults = el('input', { type: 'number', value: String(p.max_results), min: '1', max: '50', className: 'narrow' })
   const prefer = el('textarea', { value: p.prefer_domains.join('\n'), rows: 4, spellcheck: false })
   const exclude = el('textarea', { value: p.exclude_domains.join('\n'), rows: 4, spellcheck: false })
+  const only = el('textarea', { value: p.only_domains.join('\n'), rows: 4, spellcheck: false })
   const minDuration = el('input', { type: 'number', value: String(p.min_duration), min: '0', max: '6000', className: 'narrow' })
   const requireDuration = el('input', { type: 'checkbox', checked: p.require_duration })
 
@@ -199,7 +201,7 @@ function renderEditor() {
     order: Number(order.value) || 0, queries: lines(queries), mode: mode.value as LinkProfile['mode'],
     language: language.value.trim() || 'auto', categories: categories.value.trim() || 'general',
     engines: engines.value.trim(), max_results: Number(maxResults.value) || 15,
-    prefer_domains: lines(prefer), exclude_domains: lines(exclude),
+    prefer_domains: lines(prefer), exclude_domains: lines(exclude), only_domains: lines(only),
     min_duration: Math.max(0, Math.round(Number(minDuration.value) || 0)),
     require_duration: requireDuration.checked,
   })
@@ -263,6 +265,7 @@ function renderEditor() {
     el('fieldset', {},
       el('legend', {}, 'Sites'),
       el('div', { className: 'row' },
+        field('Sites autorisés uniquement', only, 'vide = tous les sites ; sinon seuls ceux-ci sont affichés'),
         field('Sites mis en avant (dans cet ordre)', prefer, 'un domaine par ligne, ex. audible.fr'),
         field('Sites exclus', exclude, 'un domaine par ligne ; les sites pirates sont toujours exclus'))),
     el('fieldset', {},

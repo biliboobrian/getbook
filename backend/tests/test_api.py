@@ -737,3 +737,14 @@ def test_min_duration_hides_short_results(client, monkeypatch):
     c.put("/api/admin/profiles/audiobook", json=p, headers=ADMIN)
     body = c.get("/api/books/9782070360024/links/audiobook").json()
     assert [x["domain"] for x in body["results"]] == ["audible.fr"] and body["too_short"] == 2
+
+
+def test_only_domains_restricts_results(client, monkeypatch):
+    c = searx_client(client, monkeypatch)
+    p = c.get("/api/admin/profiles", headers=ADMIN).json()[0]  # ebook
+    p["only_domains"] = ["https://www.Gallimard.fr/catalogue", "libgen.is"]
+    r = c.put("/api/admin/profiles/ebook", json=p, headers=ADMIN)
+    assert r.json()["only_domains"] == ["gallimard.fr", "libgen.is"]
+    body = c.get("/api/books/9782070360024/links/ebook").json()
+    # fnac écarté (non autorisé), libgen toujours bloqué même s'il est autorisé
+    assert [x["domain"] for x in body["results"]] == ["gallimard.fr"]

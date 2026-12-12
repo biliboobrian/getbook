@@ -26,7 +26,7 @@ L'administration (protégée par `ADMIN_PASSWORD`) gère les **types de recherch
 - **plusieurs requêtes**, une par ligne : mots-clés libres + variables du livre (`{title}`, `{full_title}`, `{author}`, `{authors}`, `{isbn}`, `{publisher}`, `{year}`) ;
 - **exécution** : toutes les requêtes en parallèle (résultats fusionnés, dédoublonnés) ou l'une après l'autre jusqu'à obtenir des résultats ;
 - langue, catégories et moteurs SearXNG, nombre maximal de résultats ;
-- **sites mis en avant** (affichés en premier) et **sites exclus** ;
+- **sites autorisés** (si la liste est remplie, seuls ces sites sont affichés), **sites mis en avant** (affichés en premier) et **sites exclus** ;
 - **durée minimale** : un résultat plus court (extrait, bande-annonce) est masqué ; la durée vient des vidéos (catégorie `videos`) ou du texte de la page (« Durée : 11 h 02 min ») ;
 - bouton **Tester** : exécute le type (même non enregistré) sur un livre et montre chaque requête envoyée et les liens retenus.
 
