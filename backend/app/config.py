@@ -12,6 +12,11 @@ class Settings(BaseSettings):
     # Instance SearXNG privée (boutons Ebook / Audiobook), ex. http://searxng:8080
     searxng_url: str | None = None
     web_links_ttl: int = 3 * 24 * 3600  # liens ebook / livre audio en cache
+    # Téléchargement (yt-dlp) des liens sous licence libre (Creative Commons / domaine public)
+    downloads_enabled: bool = True
+    download_max_file_mb: int = 2048  # par fichier
+    downloads_max_gb: float = 10.0  # place totale ; les moins récemment demandés sont supprimés
+    downloads_keep_days: int = 30
     # Cache serveur (SQLite + jaquettes WebP) : dossier persistant
     data_dir: str = "data"
     search_ttl: int = 24 * 3600  # recherche valide (toutes les sources ont répondu)

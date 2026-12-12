@@ -44,7 +44,7 @@ export default defineConfig({
             },
           },
           {
-            urlPattern: ({ url }) => url.pathname.startsWith('/api/') && !url.pathname.startsWith('/api/admin/'),
+            urlPattern: ({ url }) => url.pathname.startsWith('/api/') && !/^\/api\/(admin|downloads|media)\//.test(url.pathname),
             handler: 'NetworkFirst',
             options: {
               cacheName: 'api',

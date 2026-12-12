@@ -93,3 +93,13 @@ button.secondary { background: var(--card); color: inherit; }
   position: fixed; bottom: 1rem; left: 50%; transform: translateX(-50%);
   background: #b00020; color: #fff; padding: 0.4rem 0.9rem; border-radius: 999px; margin: 0;
 }
+
+/* --- Téléchargement (licence libre) --- */
+.dl { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.3rem; }
+.dl:empty { display: none; }
+button.small, a.button.small { padding: 0.3rem 0.7rem; font-size: 0.85rem; }
+a.button { display: inline-block; border-radius: 8px; background: var(--primary); color: #fff; text-decoration: none; }
+.dl button { border: 1px solid var(--primary); background: transparent; color: inherit; }
+.dl .license { color: var(--muted); }
+.dl .error { color: #d93025; }
+.muted { color: var(--muted); }

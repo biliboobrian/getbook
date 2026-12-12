@@ -143,3 +143,73 @@ export function formatDuration(minutes: number): string {
   const m = minutes % 60
   return h ? `${h} h ${String(m).padStart(2, '0')}` : `${m} min`
 }
+
+// ---------- Téléchargement des liens sous licence libre (yt-dlp côté serveur) ----------
+const MEDIA_HOSTS = ['youtube.com', 'youtu.be', 'dailymotion.com', 'dai.ly', 'vimeo.com', 'soundcloud.com', 'archive.org']
+
+export function isMediaUrl(url: string): boolean {
+  try {
+    const h = new URL(url).hostname.toLowerCase().replace(/^(www|m)\./, '')
+    return MEDIA_HOSTS.some((d) => h === d || h.endsWith('.' + d))
+  } catch {
+    return false
+  }
+}
+
+export interface MediaCheck {
+  url: string
+  allowed: boolean
+  license: string | null
+  title: string | null
+  uploader: string | null
+  reason: string | null
+}
+
+export interface DownloadJob {
+  id: string
+  url: string
+  status: 'queued' | 'running' | 'done' | 'error'
+  title: string | null
+  license: string | null
+  uploader: string | null
+  progress: number | null
+  filename: string | null
+  size: number | null
+  error: string | null
+}
+
+export function checkMedia(url: string): Promise<MediaCheck> {
+  return get(`/api/media/check?${new URLSearchParams({ url })}`)
+}
+
+export async function startDownload(url: string): Promise<DownloadJob> {
+  const res = await fetch(`${API_URL}/api/downloads`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }),
+  })
+  if (!res.ok) {
+    const detail = await res.json().then((d) => d.detail, () => null)
+    throw new ApiError(res.status, typeof detail === 'string' ? detail : `Erreur API (${res.status})`)
+  }
+  return res.json()
+}
+
+export function downloadStatus(id: string): Promise<DownloadJob> {
+  return get(`/api/downloads/${id}`)
+}
+
+export function downloadFileUrl(id: string): string {
+  return `${API_URL}/api/downloads/${id}/file`
+}
+
+export function formatSize(bytes: number): string {
+  return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} Go` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} Mo`
+}
+
+/** « Creative Commons Attribution license (reuse allowed) » → « CC BY » ; domaine public… */
+export function shortLicense(license: string | null): string {
+  const s = (license ?? '').toLowerCase()
+  if (/public ?domain|publicdomain|cc0|no-rights-reserved/.test(s)) return 'domaine public'
+  const m = s.match(/cc[- ]?(by(?:[- ](?:nc|sa|nd))*)/) ?? s.match(/licenses\/(by(?:-(?:nc|sa|nd))*)/)
+  if (m) return 'CC ' + m[1].toUpperCase().replace(/[- ]/g, '-')
+  return s.includes('creative commons') ? 'CC BY' : 'licence libre'
+}

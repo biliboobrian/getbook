@@ -19,6 +19,12 @@ Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur,
 
 Sur la page d'un livre, les boutons **Ebook** et **Audiobook** lancent une recherche web via une instance **SearXNG** privée (service `searxng` du `docker-compose.yml`, non exposé) : titre + auteur + « ebook epub » ou « livre audio ». Les liens trouvés (librairies, plateformes de livres audio, bibliothèques…) s'affichent sous la fiche et sont mis en cache 3 jours.
 
+## Téléchargement des contenus libres (yt-dlp)
+
+À côté de chaque lien YouTube, Dailymotion, Vimeo, SoundCloud ou archive.org (LibriVox), l'app vérifie la **licence déclarée par la source**. Un bouton **⬇ Télécharger** n'apparaît que pour les contenus sous licence **Creative Commons** ou dans le **domaine public** : le serveur récupère alors la meilleure piste audio disponible avec [yt-dlp](https://github.com/yt-dlp/yt-dlp) (sans réencodage), puis l'app propose le fichier. Un livre en plusieurs chapitres (archive.org) est livré en `.zip`. Les autres liens restent de simples liens.
+
+La licence est celle indiquée par la personne qui a publié le contenu. Les fichiers sont gardés dans le volume `/data/downloads` : 30 jours après la dernière demande, et dans la limite de 10 Go (les plus anciens sont supprimés). YouTube change souvent : reconstruire l'image régulièrement met yt-dlp à jour.
+
 ## Administration (`/admin/`)
 
 L'administration (protégée par `ADMIN_PASSWORD`) gère les **types de recherche web** : chaque type actif devient un bouton de la page livre. Pour chaque type :
@@ -109,6 +115,9 @@ La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derri�
 | GET | `/api/books/{id}/links/{type}` | liens web du type (`ebook`, `audiobook`…) via SearXNG |
 | GET/PUT/DELETE | `/api/admin/profiles[/{type}]` | gestion des types (en-tête `Authorization: Bearer <ADMIN_PASSWORD>`) |
 | POST | `/api/admin/test` | essai d'un type sur un livre : `{book_id, lang, profile}` |
+| GET | `/api/media/check?url=…` | licence d'un lien : `allowed` si Creative Commons / domaine public |
+| POST | `/api/downloads` | `{url}` : prépare le téléchargement (403 sans licence libre) |
+| GET | `/api/downloads/{id}` · `/api/downloads/{id}/file` | avancement · fichier |
 | GET | `/api/covers/{hash}-{l\|s}.webp` | jaquette compressée (l = 600 px, s = vignette 220 px) |
 | GET | `/api/stats` | contenu du cache serveur |
 | GET | `/api/health` | — |
@@ -127,6 +136,10 @@ Si une source tombe, l'autre répond quand même (`errors` dans la réponse).
 | `SEARXNG_URL` | — | URL de SearXNG (fixée à `http://searxng:8080` par le compose) ; sans elle, les boutons Ebook / Audiobook sont désactivés |
 | `CONTACT` | — | E-mail ou URL de contact transmis aux sources (User-Agent). Obligatoire pour activer Wikipédia |
 | `ADMIN_PASSWORD` | — | Mot de passe de l'administration `/admin/` (vide = désactivée). Choisir un mot de passe long, et servir le site en HTTPS |
+| `DOWNLOADS_ENABLED` | `true` | Téléchargement des contenus sous licence libre |
+| `DOWNLOADS_MAX_GB` | `10` | Place disque maximale des fichiers téléchargés |
+| `DOWNLOADS_KEEP_DAYS` | `30` | Durée de conservation après la dernière demande |
+| `DOWNLOAD_MAX_FILE_MB` | `2048` | Taille maximale d'un fichier |
 | `SEARCH_TTL` | `86400` | Validité d'une recherche en cache (s) |
 | `PARTIAL_SEARCH_TTL` | `600` | Idem quand une source était en panne (s) |
 | `BOOK_TTL` | `604800` | Validité d'une page livre complète (s) |

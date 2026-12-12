@@ -1,4 +1,5 @@
 import shutil
+import time
 
 import httpx
 import pytest
@@ -748,3 +749,94 @@ def test_only_domains_restricts_results(client, monkeypatch):
     body = c.get("/api/books/9782070360024/links/ebook").json()
     # fnac écarté (non autorisé), libgen toujours bloqué même s'il est autorisé
     assert [x["domain"] for x in body["results"]] == ["gallimard.fr"]
+
+
+# ---------- téléchargement des liens sous licence libre (yt-dlp simulé) ----------
+
+def fake_ytdlp(monkeypatch, meta: dict, files: dict[str, bytes] | None = None):
+    from app import downloads
+    probes = []
+
+    def probe(url, cache_dir):
+        probes.append(url)
+        return {"title": "Titre", "license": None, "uploader": "Chaîne", "playlist": False,
+                "extractor": "Youtube"} | meta
+
+    def fetch(url, target, cache_dir, max_bytes, on_progress):
+        on_progress(0.5)
+        for name, data in (files or {"Titre.opus": b"audio" * 100}).items():
+            (target / name).write_bytes(data)
+
+    monkeypatch.setattr(downloads, "probe", probe)
+    monkeypatch.setattr(downloads, "fetch", fetch)
+    return probes
+
+
+def wait_done(c, jid):
+    for _ in range(100):
+        job = c.get(f"/api/downloads/{jid}").json()
+        if job["status"] in ("done", "error"):
+            return job
+        time.sleep(0.05)
+    raise AssertionError("téléchargement jamais terminé")
+
+
+def test_license_rules():
+    from app.downloads import is_free, is_media_url
+    assert is_free("Creative Commons Attribution license (reuse allowed)")
+    assert is_free("http://creativecommons.org/publicdomain/mark/1.0/")
+    assert is_free("cc-by-nc") and is_free("no-rights-reserved")
+    assert not is_free(None) and not is_free("all-rights-reserved") and not is_free("Standard YouTube License")
+    assert is_media_url("https://m.youtube.com/watch?v=x") and is_media_url("https://archive.org/details/x")
+    assert not is_media_url("https://www.fnac.com/a1") and not is_media_url("file:///etc/passwd")
+    assert not is_media_url("https://youtube.com.evil.example/x")
+
+
+def test_download_refused_without_free_license(client, monkeypatch):
+    c = client()
+    probes = fake_ytdlp(monkeypatch, {"license": None})
+    url = "https://www.youtube.com/watch?v=nonlibre"
+    check = c.get("/api/media/check", params={"url": url}).json()
+    assert check["allowed"] is False and "licence" in check["reason"]
+    assert c.post("/api/downloads", json={"url": url}).status_code == 403
+    c.get("/api/media/check", params={"url": url})
+    assert len(probes) == 1  # contrôle en cache
+    # autre site : refusé sans même interroger yt-dlp
+    assert c.get("/api/media/check", params={"url": "https://www.fnac.com/x"}).json()["allowed"] is False
+    assert c.post("/api/downloads", json={"url": "https://www.fnac.com/x"}).status_code == 422
+    assert len(probes) == 1
+
+
+def test_download_creative_commons(client, monkeypatch):
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": "Creative Commons Attribution license (reuse allowed)"})
+    url = "https://www.youtube.com/watch?v=libre"
+    assert c.get("/api/media/check", params={"url": url}).json()["allowed"] is True
+    job = c.post("/api/downloads", json={"url": url}).json()
+    done = wait_done(c, job["id"])
+    assert done["status"] == "done" and done["filename"] == "Titre.opus" and done["size"] == 500
+    r = c.get(f"/api/downloads/{job['id']}/file")
+    assert r.status_code == 200 and r.content == b"audio" * 100
+    assert "attachment" in r.headers["content-disposition"]
+    assert c.post("/api/downloads", json={"url": url}).json()["status"] == "done"  # déjà prêt
+
+
+def test_download_archive_chapters_zipped(client, monkeypatch):
+    import io
+    import zipfile
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": "http://creativecommons.org/publicdomain/mark/1.0/", "playlist": True,
+                             "extractor": "ArchiveOrg", "title": "Les Misérables"},
+               files={"001 - Chapitre 1.mp3": b"a", "002 - Chapitre 2.mp3": b"b"})
+    job = c.post("/api/downloads", json={"url": "https://archive.org/details/miserables_librivox"}).json()
+    done = wait_done(c, job["id"])
+    assert done["filename"] == "Les Misérables.zip"
+    z = zipfile.ZipFile(io.BytesIO(c.get(f"/api/downloads/{job['id']}/file").content))
+    assert z.namelist() == ["001 - Chapitre 1.mp3", "002 - Chapitre 2.mp3"]
+
+
+def test_youtube_playlist_refused(client, monkeypatch):
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": "Creative Commons", "playlist": True, "extractor": "YoutubeTab"})
+    check = c.get("/api/media/check", params={"url": "https://www.youtube.com/playlist?list=PL1"}).json()
+    assert check["allowed"] is False

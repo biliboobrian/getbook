@@ -17,6 +17,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .config import get_settings
 from .covers import CoverStore, localize
 from .db import Database
+from .downloads import Downloader, DownloadJob, MediaCheck, is_media_url, media_type
 from .fuzzy import fold, rerank
 from .merge import merge
 from .models import Book, DescriptionResponse, SearchResponse
@@ -33,6 +34,10 @@ async def lifespan(app: FastAPI):
     data = Path(settings.data_dir)
     app.state.db = Database(data / "getbook.db")
     app.state.covers = CoverStore(app.state.db, data / "covers")
+    app.state.downloads = Downloader(
+        app.state.db, data / "downloads", max_bytes=settings.download_max_file_mb * 1024 * 1024,
+        max_total=int(settings.downloads_max_gb * 1024 ** 3), keep=settings.downloads_keep_days * 24 * 3600)
+    await app.state.downloads.prune()
     await app.state.db.run(app.state.db.cleanup, settings.stale_keep)
     app.state.http = httpx.AsyncClient(
         timeout=settings.request_timeout,
@@ -307,6 +312,53 @@ async def admin_test(request: Request, body: TestRequest) -> TestResponse:
 
 
 app.include_router(admin)
+
+
+# ---------- téléchargement des liens sous licence libre (yt-dlp) ----------
+
+def _downloader(request: Request) -> Downloader:
+    if not settings.downloads_enabled:
+        raise HTTPException(status_code=503, detail="Téléchargements désactivés")
+    return request.app.state.downloads
+
+
+class DownloadRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=2000)
+
+
+@app.get("/api/media/check", response_model=MediaCheck)
+async def media_check(request: Request, url: Annotated[str, Query(min_length=8, max_length=2000)]) -> MediaCheck:
+    """Le lien peut-il être téléchargé ? (licence Creative Commons ou domaine public)"""
+    return await _downloader(request).check(url)
+
+
+@app.post("/api/downloads", response_model=DownloadJob)
+async def start_download(request: Request, body: DownloadRequest) -> DownloadJob:
+    if not is_media_url(body.url):
+        raise HTTPException(status_code=422, detail="Site non pris en charge")
+    try:
+        return await _downloader(request).start(body.url)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@app.get("/api/downloads/{jid}", response_model=DownloadJob)
+async def download_status(request: Request, jid: Annotated[str, PathParam(pattern=r"^[0-9a-f]{20}$")]) -> DownloadJob:
+    job = await _downloader(request).get(jid)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Téléchargement inconnu")
+    return job
+
+
+@app.get("/api/downloads/{jid}/file")
+async def download_file(request: Request, jid: Annotated[str, PathParam(pattern=r"^[0-9a-f]{20}$")]) -> FileResponse:
+    downloader = _downloader(request)
+    job = await downloader.get(jid)
+    path = downloader.file(job) if job else None
+    if path is None:
+        raise HTTPException(status_code=404, detail="Fichier indisponible")
+    await downloader.touch(jid)
+    return FileResponse(path, filename=path.name, media_type=media_type(path), headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.get("/api/covers/{name}")

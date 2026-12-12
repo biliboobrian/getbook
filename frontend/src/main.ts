@@ -1,7 +1,8 @@
 import './style.css'
 import { registerSW } from 'virtual:pwa-register'
 import {
-  formatDuration,
+  checkMedia, downloadFileUrl, downloadStatus, formatDuration, formatSize, isMediaUrl, shortLicense,
+  startDownload, type DownloadJob, type MediaCheck,
   ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getLinks, recallBook, rememberBook,
   searchBooks, type Book, type LinkKind, type WebLinks,
 } from './api'
@@ -188,6 +189,98 @@ fetchLinkKinds()
   })
   .catch(() => {})
 
+// --- Téléchargement (licence libre) à côté des liens ---
+type MediaState =
+  | { step: 'checking' }
+  | { step: 'none'; reason: string | null }
+  | { step: 'ready'; check: MediaCheck }
+  | { step: 'job'; check: MediaCheck; job: DownloadJob }
+  | { step: 'failed'; check: MediaCheck; error: string }
+const media = new Map<string, MediaState>()
+const polling = new Set<string>()
+// contrôles de licence : 3 à la fois (chaque contrôle interroge le site)
+const checkQueue: string[] = []
+let checking = 0
+function pumpChecks() {
+  while (checking < 3 && checkQueue.length) {
+    const url = checkQueue.shift()!
+    checking++
+    checkMedia(url)
+      .then((check) => setMedia(url, check.allowed ? { step: 'ready', check } : { step: 'none', reason: check.reason }))
+      .catch(() => setMedia(url, { step: 'none', reason: 'contrôle impossible' }))
+      .finally(() => { checking--; pumpChecks() })
+  }
+}
+
+function setMedia(url: string, state: MediaState) {
+  media.set(url, state)
+  for (const slot of document.querySelectorAll<HTMLElement>('.dl')) {
+    if (slot.dataset.url === url) drawMedia(slot, url)
+  }
+}
+
+function mediaSlot(url: string): HTMLElement | null {
+  if (!isMediaUrl(url)) return null
+  const slot = el('span', { className: 'dl' })
+  slot.dataset.url = url
+  if (!media.has(url)) {
+    media.set(url, { step: 'checking' })
+    checkQueue.push(url)
+    pumpChecks()
+  }
+  drawMedia(slot, url)
+  return slot
+}
+
+function drawMedia(slot: HTMLElement, url: string) {
+  const state = media.get(url)
+  if (!state || state.step === 'checking') return slot.replaceChildren(el('small', { className: 'muted' }, 'vérification de la licence…'))
+  if (state.step === 'none') return slot.replaceChildren()  // pas de licence libre : simple lien
+  const lic = el('small', { className: 'license', title: state.check.license ?? '' },
+    `${shortLicense(state.check.license)}${state.check.uploader ? ` · ${state.check.uploader}` : ''}`)
+  if (state.step === 'ready' || state.step === 'failed') {
+    const btn = el('button', { type: 'button', className: 'secondary small' }, '⬇ Télécharger')
+    btn.addEventListener('click', () => requestDownload(url, state.check))
+    return slot.replaceChildren(btn, lic,
+      state.step === 'failed' ? el('small', { className: 'error' }, ` ${state.error}`) : '')
+  }
+  const { job } = state
+  if (job.status === 'done') {
+    const a = el('a', { className: 'button small', href: downloadFileUrl(job.id), download: job.filename ?? '' },
+      `💾 Enregistrer${job.size ? ` (${formatSize(job.size)})` : ''}`)
+    return slot.replaceChildren(a, lic)
+  }
+  const pct = job.progress != null ? ` ${Math.round(job.progress * 100)} %` : ''
+  slot.replaceChildren(el('small', {}, job.status === 'queued' ? '⏳ en attente…' : `⏳ préparation sur le serveur…${pct}`), lic)
+}
+
+async function requestDownload(url: string, check: MediaCheck) {
+  try {
+    const job = await startDownload(url)
+    setMedia(url, { step: 'job', check, job })
+    pollDownload(url, check, job)
+  } catch (err) {
+    setMedia(url, { step: 'failed', check, error: err instanceof Error ? err.message : 'erreur' })
+  }
+}
+
+async function pollDownload(url: string, check: MediaCheck, job: DownloadJob) {
+  if (polling.has(job.id)) return
+  polling.add(job.id)
+  try {
+    while (job.status === 'queued' || job.status === 'running') {
+      await new Promise((r) => setTimeout(r, 1500))
+      job = await downloadStatus(job.id)
+      setMedia(url, { step: 'job', check, job })
+    }
+    if (job.status === 'error') setMedia(url, { step: 'failed', check, error: job.error ?? 'échec du téléchargement' })
+  } catch {
+    setMedia(url, { step: 'failed', check, error: 'serveur injoignable' })
+  } finally {
+    polling.delete(job.id)
+  }
+}
+
 function renderLinks(container: HTMLElement) {
   if (!linksState) return container.replaceChildren()
   const { kind, status, data, error } = linksState
@@ -205,6 +298,7 @@ function renderLinks(container: HTMLElement) {
         el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer' }, r.title),
         el('small', {}, r.domain, r.duration ? ` · ⏱ ${formatDuration(r.duration)}` : ''),
         r.content && el('p', {}, r.content),
+        mediaSlot(r.url),
       ))),
   )
 }
