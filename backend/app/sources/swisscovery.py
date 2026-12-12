@@ -64,8 +64,14 @@ def parse_record(rec: ET.Element) -> Book | None:
         date = m.group(1)
 
     isbns = [n for f in _fields(rec, "020") for raw in f.get("a", []) if (n := normalize_isbn(raw))]
-    pages = next((m.group(1) for f in _fields(rec, "300") for a in f.get("a", [])
-                  if (m := re.search(r"(\d+)\s*(?:p\.|pages|S\.)", a))), None)
+    extent = " ".join(a for f in _fields(rec, "300") for a in f.get("a", []))
+    # Notice d'un ensemble de plusieurs volumes (un ISBN par volume) : ne pas la rattacher
+    # à l'ISBN d'un seul volume, et le nombre de pages est ambigu.
+    multi_volume = len(set(isbns)) > 1 or bool(re.match(r"\s*[2-9]\d* vol", extent))
+    if multi_volume:
+        isbns = []
+    pages = None if multi_volume else next(
+        (m.group(1) for m in [re.search(r"(\d+)\s*(?:p\.|pages|S\.)", extent)] if m), None)
     lang = control.get("008", "")[35:38] or None
     subjects = [_clean(a) for tag in ("650", "655") for f in _fields(rec, tag) for a in f.get("a", [])]
     return Book(

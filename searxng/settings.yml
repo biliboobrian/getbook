@@ -1,0 +1,23 @@
+# Voir https://docs.searxng.org/admin/settings/index.html
+use_default_settings:
+  engines:
+    # Bibliothèques pirates : désactivées (getbook cherche où acheter / emprunter)
+    remove:
+      - annas archive
+      - library genesis
+      - z-library
+
+general:
+  instance_name: "getbook"
+
+server:
+  secret_key: "overridden-by-env"   # remplacé par SEARXNG_SECRET
+  limiter: false                    # instance privée, interrogée uniquement par l'API
+  image_proxy: false
+
+search:
+  safe_search: 0
+  default_lang: "fr"
+  formats:
+    - html
+    - json                          # indispensable pour l'API

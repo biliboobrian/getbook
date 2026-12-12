@@ -7,6 +7,9 @@ class Settings(BaseSettings):
     # Clé Google Books optionnelle (quota plus élevé). Sans clé : ~1000 requêtes/jour.
     google_books_api_key: str | None = None
     request_timeout: float = 10.0
+    # Instance SearXNG privée (boutons Ebook / Audiobook), ex. http://searxng:8080
+    searxng_url: str | None = None
+    web_links_ttl: int = 3 * 24 * 3600  # liens ebook / livre audio en cache
     # Cache serveur (SQLite + jaquettes WebP) : dossier persistant
     data_dir: str = "data"
     search_ttl: int = 24 * 3600  # recherche valide (toutes les sources ont répondu)

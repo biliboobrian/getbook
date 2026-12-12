@@ -18,7 +18,7 @@ from .db import Database
 from .fuzzy import fold, rerank
 from .merge import merge
 from .models import Book, DescriptionResponse, SearchResponse
-from .sources import bnf, google, openlibrary, sudoc, swisscovery, wikipedia
+from .sources import bnf, google, openlibrary, searxng, sudoc, swisscovery, wikipedia
 from .utils import SourcePaused, looks_like_isbn
 
 log = logging.getLogger("getbook")
@@ -158,7 +158,8 @@ async def get_book(
     errors: list[str] = []
     if isbn:
         lists, errors = await query_sources(client, isbn, isbn, lang, 1, 5)
-        merged = merge([book] if book else [], *lists)
+        # données fraîches des sources d'abord ; la fiche connue comble les manques
+        merged = merge(*lists, [book] if book else [])
         book = merged[0] if merged else book
     if book is None:
         raise HTTPException(status_code=404, detail="Livre introuvable")
@@ -180,6 +181,41 @@ async def get_book(
     # fiche marquée « complète » seulement si toutes les sources ont répondu
     saved = await db.run(db.save_books, [book], not errors)
     return (await respond(db, saved))[0]
+
+
+@app.get("/api/books/{book_id}/links/{kind}", response_model=searxng.WebLinks)
+async def book_links(
+    request: Request,
+    book_id: Annotated[str, PathParam(max_length=80)],
+    kind: Annotated[str, PathParam(pattern=r"^(ebook|audiobook)$")],
+    lang: Annotated[str | None, Query(max_length=5)] = "fr",
+) -> searxng.WebLinks:
+    """Liens web vers la version ebook ou livre audio du livre, via SearXNG (en cache)."""
+    if not settings.searxng_url:
+        raise HTTPException(status_code=503, detail="SearXNG n'est pas configuré (SEARXNG_URL)")
+    db: Database = request.app.state.db
+    lang = lang or "fr"
+    stored = await db.run(db.get_book, book_id)
+    book = stored[0] if stored else await get_book(request, book_id, lang)
+    key = f"{book.id}|{kind}|{lang}"
+    cached = await db.run(db.get_links, key)
+    if cached and cached[1]:
+        return searxng.WebLinks.model_validate_json(cached[0])
+
+    try:
+        for query in searxng.build_queries(book, kind, lang):
+            results = await searxng.search(request.app.state.http, settings.searxng_url, query, lang)
+            if results:
+                break
+    except httpx.HTTPError as exc:
+        log.warning("SearXNG en erreur : %r", exc)
+        if cached:
+            return searxng.WebLinks.model_validate_json(cached[0])
+        raise HTTPException(status_code=502, detail="SearXNG indisponible") from exc
+    links = searxng.WebLinks(kind=kind, query=query, results=results)
+    if results:
+        await db.run(db.save_links, key, links.model_dump_json(), settings.web_links_ttl)
+    return links
 
 
 @app.get("/api/covers/{name}")

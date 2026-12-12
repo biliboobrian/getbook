@@ -1,6 +1,9 @@
 import './style.css'
 import { registerSW } from 'virtual:pwa-register'
-import { ApiError, bookKey, getBook, recallBook, rememberBook, searchBooks, type Book } from './api'
+import {
+  ApiError, bookKey, getBook, getLinks, recallBook, rememberBook, searchBooks,
+  type Book, type LinkKind, type WebLinks,
+} from './api'
 
 registerSW({ immediate: true })
 
@@ -167,6 +170,48 @@ more.addEventListener('click', () => {
 // --- Page livre ---
 let currentKey = ''
 
+// Liens ebook / livre audio de la page affichée (gardés si la fiche se met à jour)
+type LinksState = { kind: LinkKind; status: 'loading' | 'done' | 'error'; data?: WebLinks; error?: string }
+let linksState: LinksState | null = null
+const LINK_LABELS: Record<LinkKind, string> = { ebook: 'Ebook', audiobook: 'Livre audio' }
+
+function renderLinks(container: HTMLElement) {
+  if (!linksState) return container.replaceChildren()
+  const { kind, status, data, error } = linksState
+  const title = el('h2', {}, `${LINK_LABELS[kind]} — résultats web`)
+  if (status === 'loading') return container.replaceChildren(title, el('p', { className: 'status' }, 'Recherche en cours…'))
+  if (status === 'error') return container.replaceChildren(title, el('p', { className: 'status' }, error ?? 'Erreur'))
+  const results = data!.results
+  container.replaceChildren(
+    title,
+    el('p', { className: 'status' }, results.length ? `Recherche : ${data!.query}` : 'Aucun résultat trouvé.'),
+    el('ul', { className: 'weblinks' }, ...results.map((r) =>
+      el('li', {},
+        el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer' }, r.title),
+        el('small', {}, r.domain),
+        r.content && el('p', {}, r.content),
+      ))),
+  )
+}
+
+async function loadLinks(book: Book, kind: LinkKind, container: HTMLElement) {
+  const key = currentKey
+  linksState = { kind, status: 'loading' }
+  renderLinks(container)
+  try {
+    const data = await getLinks(bookKey(book), kind, state.lang || 'fr')
+    if (currentKey !== key || linksState?.kind !== kind) return
+    linksState = { kind, status: 'done', data }
+  } catch (err) {
+    if (currentKey !== key || linksState?.kind !== kind) return
+    const msg = err instanceof ApiError && err.status === 503
+      ? 'Recherche web indisponible (SearXNG non configuré).'
+      : 'Recherche web indisponible pour le moment.'
+    linksState = { kind, status: 'error', error: msg }
+  }
+  renderLinks(container)
+}
+
 function row(label: string, value: Child): Node[] {
   return value ? [el('dt', {}, label), el('dd', {}, value)] : []
 }
@@ -190,6 +235,17 @@ function renderBook(book: Book, loading: boolean) {
     ? el('button', { type: 'button', className: 'secondary' }, 'Partager')
     : null
   shareBtn?.addEventListener('click', () => navigator.share({ title: book.title, url: location.href }).catch(() => {}))
+
+  const webLinks = el('section', { className: 'book-weblinks' })
+  renderLinks(webLinks)
+  const linkButtons = (['ebook', 'audiobook'] as LinkKind[]).map((kind) => {
+    const b = el('button', { type: 'button', className: 'secondary' }, kind === 'ebook' ? '📖 Ebook' : '🎧 Audiobook')
+    b.addEventListener('click', () => {
+      loadLinks(book, kind, webLinks)
+      webLinks.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    })
+    return b
+  })
 
   const links = Object.entries(book.links).map(([k, href]) =>
     el('a', { href, target: '_blank', rel: 'noopener noreferrer' }, `Voir sur ${SOURCE_NAMES[k] ?? k}`))
@@ -217,9 +273,10 @@ function renderBook(book: Book, loading: boolean) {
         ),
         book.categories.length > 0 &&
           el('ul', { className: 'tags' }, ...book.categories.map((c) => el('li', {}, c))),
-        el('div', { className: 'actions' }, copyBtn, shareBtn),
+        el('div', { className: 'actions' }, ...linkButtons, copyBtn, shareBtn),
       ),
     ),
+    webLinks,
     el('section', { className: 'book-synopsis' }, el('h2', {}, 'Synopsis'), synopsis),
     links.length > 0 && el('p', { className: 'links' }, ...links),
     loading && el('p', { className: 'status' }, 'Mise à jour des informations…'),
@@ -227,6 +284,7 @@ function renderBook(book: Book, loading: boolean) {
 }
 
 async function showBook(key: string) {
+  if (currentKey !== key) linksState = null
   currentKey = key
   const known = recallBook(key)
   if (known) renderBook(known, true)

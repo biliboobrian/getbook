@@ -15,6 +15,12 @@ Sources, toutes via des API ouvertes, interrogées en parallèle :
 
 Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur, chaque fiche étant complétée par les autres sources, puis reclassés par ressemblance avec la recherche. Les serveurs sont ménagés (requêtes espacées, pause de 5 min après un refus) : la BnF bloque temporairement les clients trop insistants.
 
+## Ebook et livre audio (SearXNG)
+
+Sur la page d'un livre, les boutons **Ebook** et **Audiobook** lancent une recherche web via une instance **SearXNG** privée (service `searxng` du `docker-compose.yml`, non exposé) : titre + auteur + « ebook epub » ou « livre audio ». Les liens trouvés (librairies, plateformes de livres audio, bibliothèques…) s'affichent sous la fiche et sont mis en cache 3 jours.
+
+Les moteurs de bibliothèques pirates de SearXNG sont désactivés (`searxng/settings.yml`) et les sites de téléchargement illégal connus sont écartés des résultats.
+
 ## Cache serveur
 
 Tout est mis en cache dans le volume `/data` :
@@ -40,7 +46,7 @@ getbook/
 ## Lancer avec Docker
 
 ```bash
-cp .env.example .env      # renseigner GOOGLE_BOOKS_API_KEY (recommandé)
+cp .env.example .env      # renseigner SEARXNG_SECRET, et GOOGLE_BOOKS_API_KEY (recommandé)
 docker compose up -d --build
 ```
 
@@ -53,13 +59,24 @@ services:
   getbook:
     image: <user>/getbook:latest
     restart: unless-stopped
+    depends_on: [searxng]
     environment:
       GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY}
       CONTACT: ${CONTACT}
+      SEARXNG_URL: http://searxng:8080
     volumes:
       - getbook-data:/data
     ports:
       - "8080:8000"
+
+  searxng:                      # interne, non exposé
+    image: docker.io/searxng/searxng:latest
+    restart: unless-stopped
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET}
+      SEARXNG_BASE_URL: http://searxng:8080/
+    volumes:
+      - ./searxng:/etc/searxng:rw   # copier le dossier searxng/ du dépôt
 
 volumes:
   getbook-data:
@@ -74,6 +91,7 @@ La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derri�
 | GET | `/api/books` | `q` (titre, auteur ou ISBN, requis), `lang` (`fr` par défaut, vide = toutes), `page`, `limit` (20) |
 | GET | `/api/books/{id}` | fiche complète d'un livre (`id` = ISBN, `gb-…` ou `ol-OL…W`) : toutes les sources interrogées par ISBN et fusionnées |
 | GET | `/api/openlibrary/works/{OLxxxW}/description` | synopsis Open Library d'une œuvre |
+| GET | `/api/books/{id}/links/{ebook\|audiobook}` | liens web vers la version ebook / livre audio (SearXNG) |
 | GET | `/api/covers/{hash}-{l\|s}.webp` | jaquette compressée (l = 600 px, s = vignette 220 px) |
 | GET | `/api/stats` | contenu du cache serveur |
 | GET | `/api/health` | — |
@@ -88,6 +106,8 @@ Si une source tombe, l'autre répond quand même (`errors` dans la réponse).
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `GOOGLE_BOOKS_API_KEY` | — | Clé Google Books. **Fortement recommandée** : sans clé, le quota anonyme est partagé et souvent épuisé (erreurs 429), seule Open Library répond alors |
+| `SEARXNG_SECRET` | — | Clé secrète de l'instance SearXNG (obligatoire avec le `docker-compose.yml`) |
+| `SEARXNG_URL` | — | URL de SearXNG (fixée à `http://searxng:8080` par le compose) ; sans elle, les boutons Ebook / Audiobook sont désactivés |
 | `CONTACT` | — | E-mail ou URL de contact transmis aux sources (User-Agent). Obligatoire pour activer Wikipédia |
 | `SEARCH_TTL` | `86400` | Validité d'une recherche en cache (s) |
 | `PARTIAL_SEARCH_TTL` | `600` | Idem quand une source était en panne (s) |

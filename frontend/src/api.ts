@@ -80,3 +80,23 @@ export function rememberBook(book: Book): void {
 export function recallBook(key: string): Book | undefined {
   return readStore()[key]
 }
+
+// --- Liens web ebook / livre audio (SearXNG) ---
+export type LinkKind = 'ebook' | 'audiobook'
+
+export interface WebLink {
+  title: string
+  url: string
+  content: string | null
+  domain: string
+}
+
+export interface WebLinks {
+  kind: LinkKind
+  query: string
+  results: WebLink[]
+}
+
+export function getLinks(id: string, kind: LinkKind, lang: string): Promise<WebLinks> {
+  return get(`/api/books/${encodeURIComponent(id)}/links/${kind}?${new URLSearchParams({ lang })}`)
+}

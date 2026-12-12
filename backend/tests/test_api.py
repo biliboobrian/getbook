@@ -528,3 +528,80 @@ def test_flat_generic_image_rejected():
     ImageDraw.Draw(im).rectangle((50, 200, 350, 500), fill=(180, 20, 20))  # vraie couverture
     buf = io.BytesIO(); im.save(buf, "PNG")
     assert compress(buf.getvalue()) is not None
+
+
+# ---------- liens ebook / livre audio (SearXNG) ----------
+
+SEARX_RESULTS = {"results": [
+    {"title": "L'Étranger - ebook (ePub) - Albert Camus - Achat ebook | fnac", "url": "https://www.fnac.com/a1/l-etranger", "content": "Ebook ePub"},
+    {"title": "L'Étranger PDF gratuit", "url": "https://libgen.is/book/123", "content": "download"},
+    {"title": "L'Étranger - Gallimard", "url": "https://www.gallimard.fr/etranger", "content": None},
+    {"title": "doublon", "url": "https://www.fnac.com/a1/l-etranger"},
+]}
+
+
+def test_ebook_links_filtered_and_cached(client, monkeypatch):
+    monkeypatch.setattr(main.settings, "searxng_url", "http://searxng:8080")
+    queries = []
+
+    def handler(req):
+        if req.url.host == "searxng":
+            queries.append(req.url.params["q"])
+            return httpx.Response(200, json=SEARX_RESULTS)
+        return handler_factory()(req)
+
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    r = c.get("/api/books/9782070360024/links/ebook")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["query"] == '"L\'Étranger" Albert Camus ebook epub'
+    assert [x["domain"] for x in body["results"]] == ["fnac.com", "gallimard.fr"]  # libgen écarté, sans doublon
+    assert c.get("/api/books/9782070360024/links/ebook").json() == body
+    assert len(queries) == 1  # servi depuis le cache
+
+
+def test_audiobook_query(client, monkeypatch):
+    monkeypatch.setattr(main.settings, "searxng_url", "http://searxng:8080")
+    queries = []
+
+    def handler(req):
+        if req.url.host == "searxng":
+            queries.append(req.url.params["q"])
+            return httpx.Response(200, json={"results": []})
+        return handler_factory()(req)
+
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    assert c.get("/api/books/9782070360024/links/audiobook").json()["results"] == []
+    # rien avec le titre exact : nouvel essai sans guillemets
+    assert queries == ['"L\'Étranger" Albert Camus livre audio', "L'Étranger Albert Camus livre audio"]
+    assert c.get("/api/books/9782070360024/links/autre").status_code == 422
+
+
+def test_links_without_searxng(client, monkeypatch):
+    monkeypatch.setattr(main.settings, "searxng_url", None)
+    assert client().get("/api/books/9782070360024/links/ebook").status_code == 503
+
+
+
+def test_swisscovery_multi_volume_record_not_attached_to_one_isbn():
+    import xml.etree.ElementTree as ET
+    from app.sources.swisscovery import MARC, parse_record
+
+    xml = SWISS_XML.replace(
+        '<subfield code="q">partie 1</subfield></datafield>',
+        '<subfield code="q">partie 1</subfield></datafield><datafield ind1=" " ind2=" " tag="020">'
+        '<subfield code="a">9782221281765</subfield><subfield code="q">partie 2</subfield></datafield>',
+    ).replace("387 pages", "2 volumes (387 ; 368 pages)")
+    b = parse_record(next(ET.fromstring(xml.encode()).iter(MARC + "record")))
+    assert b.isbn_13 is None and b.page_count is None
+
+
+def test_book_page_prefers_fresh_source_data(client):
+    from app.models import Book
+    c = client()
+    # fiche en cache erronée (ex. ancienne règle de fusion)
+    app.state.db.save_books([Book(id="old", title="Mauvais titre", isbn_13="9782070360024", page_count=1)])
+    b = c.get("/api/books/9782070360024").json()
+    assert b["title"] == "L'Étranger" and b["page_count"] == 185

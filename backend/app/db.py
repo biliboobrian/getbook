@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS searches (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS searches_expires ON searches(expires_at);
 
+CREATE TABLE IF NOT EXISTS web_links (
+    key        TEXT PRIMARY KEY,       -- livre + type (ebook / audiobook) + langue
+    data       TEXT NOT NULL,          -- résultats SearXNG (JSON)
+    expires_at REAL NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS covers (
     hash       TEXT PRIMARY KEY,       -- empreinte des URLs d'origine
     urls       TEXT NOT NULL,          -- URLs candidates (JSON), par ordre de préférence
@@ -197,6 +203,16 @@ class Database:
             (key, json.dumps([b.id for b in books]), json.dumps(errors), now + ttl, now),
         )
 
+    # --- liens web (ebook / livre audio) ---
+    def get_links(self, key: str) -> tuple[str, bool] | None:
+        """(JSON, encore valide ?) ou None."""
+        row = self.conn.execute("SELECT data, expires_at FROM web_links WHERE key = ?", (key,)).fetchone()
+        return (row["data"], row["expires_at"] > time.time()) if row else None
+
+    def save_links(self, key: str, data: str, ttl: float) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO web_links (key, data, expires_at) VALUES (?, ?, ?)",
+                          (key, data, time.time() + ttl))
+
     # --- jaquettes ---
     def get_cover(self, h: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM covers WHERE hash = ?", (h,)).fetchone()
@@ -211,6 +227,7 @@ class Database:
     def cleanup(self, keep_stale: float) -> None:
         """Supprime les recherches expirées depuis longtemps, optimise les index."""
         self.conn.execute("DELETE FROM searches WHERE expires_at < ?", (time.time() - keep_stale,))
+        self.conn.execute("DELETE FROM web_links WHERE expires_at < ?", (time.time() - keep_stale,))
         self.conn.execute("PRAGMA optimize")
 
     def stats(self) -> dict[str, int]:
@@ -218,6 +235,7 @@ class Database:
         return {
             "books": q("SELECT COUNT(*) FROM books"),
             "searches": q("SELECT COUNT(*) FROM searches"),
+            "web_links": q("SELECT COUNT(*) FROM web_links"),
             "covers_cached": q("SELECT COUNT(*) FROM covers WHERE status = 'ok'"),
             "covers_missing": q("SELECT COUNT(*) FROM covers WHERE status = 'missing'"),
             "covers_bytes": q("SELECT COALESCE(SUM(bytes), 0) FROM covers WHERE status = 'ok'"),
@@ -226,7 +244,7 @@ class Database:
 
     def clear(self) -> None:
         """Vide le cache (tests)."""
-        self.conn.executescript("DELETE FROM books; DELETE FROM searches; DELETE FROM covers;")
+        self.conn.executescript("DELETE FROM books; DELETE FROM searches; DELETE FROM covers; DELETE FROM web_links;")
 
     def close(self) -> None:
         self.conn.close()

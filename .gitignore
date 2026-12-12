@@ -15,3 +15,5 @@ data/
 .env.local
 *.log
 .DS_Store
+# Fichier généré par le conteneur SearXNG
+searxng/uwsgi.ini
