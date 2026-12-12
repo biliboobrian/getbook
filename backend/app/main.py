@@ -54,7 +54,9 @@ async def query_sources(
     )
     lists, errors = [], []
     for name, res in zip(names, results):
-        if isinstance(res, BaseException):
+        if isinstance(res, bnf.BnfPaused):
+            errors.append("BnF temporairement indisponible")
+        elif isinstance(res, BaseException):
             log.warning("%s en erreur : %r", name, res)
             errors.append(f"{name} indisponible")
         else:

@@ -179,3 +179,51 @@ def test_spa_fallback(tmp_path):
         assert c.get("/livre/9782070360024").text == "<html>app</html>"
         assert c.get("/app.js").text == "js"
         assert c.get("/api/inconnu").status_code == 404
+
+
+@pytest.fixture
+def reset_bnf():
+    from app.sources import bnf
+    bnf.throttle.paused_until = 0.0
+    bnf.throttle.last_call = 0.0
+    yield bnf
+    bnf.throttle.paused_until = 0.0
+
+
+def test_bnf_paused_after_connection_refused(client, reset_bnf):
+    calls = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "catalogue.bnf.fr":
+            calls.append(req)
+            raise httpx.ConnectError("refusé")
+        return handler_factory()(req)
+
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    r1 = c.get("/api/books", params={"q": "camus"}).json()
+    assert "BnF indisponible" in r1["errors"]
+    main.cache.data.clear()
+    r2 = c.get("/api/books", params={"q": "peste"}).json()
+    assert "BnF temporairement indisponible" in r2["errors"]
+    assert len(calls) == 1  # plus aucun appel pendant la pause
+    assert r2["books"]  # les autres sources répondent toujours
+
+
+def test_bnf_tolerant_query_only_when_needed(client, reset_bnf):
+    reset_bnf.MIN_INTERVAL, old = 0, reset_bnf.MIN_INTERVAL
+    bnf_queries = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "catalogue.bnf.fr":
+            bnf_queries.append(req.url.params["query"])
+        return handler_factory()(req)
+
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    c.get("/api/books", params={"q": "les évadée", "limit": 1})  # 1 résultat exact = limite
+    assert len(bnf_queries) == 1
+    main.cache.data.clear()
+    c.get("/api/books", params={"q": "les évadée", "limit": 5})  # moins que la limite
+    assert len(bnf_queries) == 3 and "evadee*" in bnf_queries[-1]
+    reset_bnf.MIN_INTERVAL = old

@@ -1,7 +1,9 @@
 """Catalogue général de la BnF (API SRU, Dublin Core) : dépôt légal, très complet
 pour les livres publiés en France, y compris les nouveautés."""
 import asyncio
+import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 
 import httpx
@@ -10,7 +12,34 @@ from ..fuzzy import prefix, significant
 from ..models import Book
 from ..utils import normalize_isbn
 
+log = logging.getLogger("getbook.bnf")
+
 API = "https://catalogue.bnf.fr/api/SRU"
+# Ménagement du serveur de la BnF, qui bloque temporairement les clients trop insistants
+MIN_INTERVAL = 0.5  # secondes minimum entre deux requêtes
+PAUSE_AFTER_FAILURE = 300  # secondes sans appeler la BnF après un refus de connexion
+
+
+class BnfPaused(Exception):
+    """La BnF a refusé des connexions récemment : on ne l'appelle pas pour l'instant."""
+
+
+class _Throttle:
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.last_call = 0.0
+        self.paused_until = 0.0
+
+    def check(self) -> None:
+        if time.monotonic() < self.paused_until:
+            raise BnfPaused("BnF en pause après des refus de connexion")
+
+    def pause(self) -> None:
+        self.paused_until = time.monotonic() + PAUSE_AFTER_FAILURE
+        log.warning("BnF : refus de connexion, pause de %s s", PAUSE_AFTER_FAILURE)
+
+
+throttle = _Throttle()
 COVER = "https://catalogue.bnf.fr/couverture?appName=NE&idArk={ark}&couverture=1"
 SRW = "{http://www.loc.gov/zing/srw/}"
 DC = "{http://purl.org/dc/elements/1.1/}"
@@ -75,6 +104,7 @@ def parse_record(rec: ET.Element) -> Book | None:
 
 
 async def _query(client: httpx.AsyncClient, cql: str, page: int, limit: int) -> list[Book]:
+    throttle.check()
     params = {
         "version": "1.2",
         "operation": "searchRetrieve",
@@ -83,7 +113,20 @@ async def _query(client: httpx.AsyncClient, cql: str, page: int, limit: int) -> 
         "maximumRecords": limit,
         "startRecord": (page - 1) * limit + 1,
     }
-    resp = await client.get(API, params=params)
+    async with throttle.lock:  # une requête à la fois, espacées
+        throttle.check()
+        wait = throttle.last_call + MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        try:
+            resp = await client.get(API, params=params)
+        except (httpx.ConnectError, httpx.ReadError, httpx.ConnectTimeout) as exc:
+            throttle.pause()
+            raise exc
+        finally:
+            throttle.last_call = time.monotonic()
+    if resp.status_code in (429, 503):
+        throttle.pause()
     resp.raise_for_status()
     root = ET.fromstring(resp.content)
     return [b for r in root.iter(SRW + "recordData") if (b := parse_record(r))]
@@ -113,13 +156,16 @@ async def search(
     suffix = ' and bib.doctype any "a"'
     if lang in LANGS:
         suffix += f' and bib.language any "{LANGS[lang]}"'
-    queries = [f'(bib.title all "{t}" or bib.author all "{t}")' + suffix]  # stricte
-    if tol := tolerant_cql(t):
-        queries.append(f"({tol})" + suffix)  # tolérante
-    results = await asyncio.gather(*(_query(client, cql, page, limit) for cql in queries),
-                                   return_exceptions=True)
-    ok = [r for r in results if not isinstance(r, BaseException)]
-    if not ok:
-        raise results[0]
-    seen: set[str] = set()
-    return [b for books in ok for b in books if not (b.id in seen or seen.add(b.id))]
+    # 1) requête exacte ; 2) requête tolérante seulement s'il manque des résultats
+    #    (pluriel/singulier, titre + auteur mélangés) : une seule requête la plupart du temps.
+    books = await _query(client, f'(bib.title all "{t}" or bib.author all "{t}")' + suffix, page, limit)
+    tol = tolerant_cql(t)
+    if tol and len(books) < limit:
+        try:
+            more = await _query(client, f"({tol})" + suffix, page, limit)
+        except (httpx.HTTPError, BnfPaused) as exc:
+            log.warning("BnF, requête tolérante en erreur : %r", exc)
+            more = []
+        seen = {b.id for b in books}
+        books += [b for b in more if b.id not in seen]
+    return books

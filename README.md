@@ -56,7 +56,7 @@ Si une source tombe, l'autre répond quand même (`errors` dans la réponse).
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `GOOGLE_BOOKS_API_KEY` | — | Clé Google Books. **Fortement recommandée** : sans clé, le quota anonyme est partagé et souvent épuisé (erreurs 429), seule Open Library répond alors |
-| `CACHE_TTL` | `600` | Durée du cache des recherches (s) |
+| `CACHE_TTL` | `3600` | Durée du cache des recherches (s) ; ménage les sources, la BnF bloquant temporairement les clients trop insistants |
 | `REQUEST_TIMEOUT` | `10` | Timeout des appels aux sources (s) |
 | `PORT` | `8080` | Port exposé (docker-compose) |
 
