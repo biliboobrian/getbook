@@ -185,6 +185,21 @@ function renderEditor() {
   const prefer = el('textarea', { value: p.prefer_domains.join('\n'), rows: 4, spellcheck: false })
   const exclude = el('textarea', { value: p.exclude_domains.join('\n'), rows: 4, spellcheck: false })
   const only = el('textarea', { value: p.only_domains.join('\n'), rows: 4, spellcheck: false })
+  // Sites de vidéos / audio : la recherche web « general » ne les renvoie presque jamais
+  const MEDIA_SITES: Record<string, string> = {
+    'youtube.com': 'videos', 'dailymotion.com': 'videos', 'vimeo.com': 'videos', 'tiktok.com': 'videos',
+    'soundcloud.com': 'music', 'deezer.com': 'music', 'spotify.com': 'music', 'bandcamp.com': 'music',
+  }
+  const siteHint = el('p', { className: 'warning', hidden: true })
+  const checkSites = () => {
+    const cats = categories.value.split(',').map((c) => c.trim())
+    const missing = [...new Set([...lines(only), ...lines(prefer)].map((d) => d.replace(/^https?:\/\/(www\.)?/, '').split('/')[0])
+      .filter((d) => MEDIA_SITES[d] && !cats.includes(MEDIA_SITES[d])).map((d) => MEDIA_SITES[d]))]
+    siteHint.hidden = !missing.length
+    siteHint.textContent = `Ces sites ne sortent presque jamais d'une recherche « general » : ajoute la catégorie ` +
+      `${missing.map((c) => `« ${c} »`).join(' et ')} dans les options SearXNG (ex. general,${missing.join(',')}).`
+  }
+  for (const input of [only, prefer, categories]) input.addEventListener('input', checkSites)
   const minDuration = el('input', { type: 'number', value: String(p.min_duration), min: '0', max: '6000', className: 'narrow' })
   const requireDuration = el('input', { type: 'checkbox', checked: p.require_duration })
 
@@ -272,7 +287,8 @@ function renderEditor() {
       el('div', { className: 'row' },
         field('Sites autorisés uniquement', only, 'vide = tous les sites ; sinon seuls ceux-ci sont affichés'),
         field('Sites mis en avant (dans cet ordre)', prefer, 'un domaine par ligne, ex. audible.fr'),
-        field('Sites exclus', exclude, 'un domaine par ligne ; les sites pirates sont toujours exclus'))),
+        field('Sites exclus', exclude, 'un domaine par ligne ; les sites pirates sont toujours exclus')),
+      siteHint),
     el('fieldset', {},
       el('legend', {}, 'Durée'),
       el('div', { className: 'row' },
@@ -287,6 +303,7 @@ function renderEditor() {
     testPanel(read),
   ] as Child[]).filter((c): c is Node => !!c))
   editor.replaceChildren(form)
+  checkSites()
 }
 
 function flash(message: string) {
