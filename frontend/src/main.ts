@@ -235,7 +235,10 @@ function mediaSlot(url: string): HTMLElement | null {
 function drawMedia(slot: HTMLElement, url: string) {
   const state = media.get(url)
   if (!state || state.step === 'checking') return slot.replaceChildren(el('small', { className: 'muted' }, 'vérification de la licence…'))
-  if (state.step === 'none') return slot.replaceChildren()  // pas de licence libre : simple lien
+  if (state.step === 'none') {  // pas de licence libre : simple lien, avec la raison
+    return slot.replaceChildren(el('small', { className: 'muted', title: 'Seuls les contenus sous licence Creative Commons ou dans le domaine public peuvent être téléchargés' },
+      `Téléchargement non proposé : ${state.reason ?? 'licence non libre'}`))
+  }
   const lic = el('small', { className: 'license', title: state.check.license ?? '' },
     `${shortLicense(state.check.license)}${state.check.uploader ? ` · ${state.check.uploader}` : ''}`)
   if (state.step === 'ready' || state.step === 'failed') {
