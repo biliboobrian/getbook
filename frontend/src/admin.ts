@@ -113,7 +113,9 @@ logoutBtn.addEventListener('click', () => {
 // ---------- État ----------
 let info: AdminInfo = { fields: {}, searxng: false }
 let profiles: LinkProfile[] = []
-let selected: string | null = null // clé du type édité ; '' = nouveau
+// clé du type édité ('' = nouveau), gardée au rechargement de la page
+const SELECTED_KEY = 'getbook:admin-selected'
+let selected: string | null = sessionStorage.getItem(SELECTED_KEY)
 
 const EMPTY: LinkProfile = {
   key: '', label: '', icon: '🔎', enabled: true, order: 10, queries: ['"{title}" {author} '],
@@ -131,6 +133,7 @@ async function start() {
   if (selected === null || (selected && !profiles.some((p) => p.key === selected))) {
     selected = profiles[0]?.key ?? ''
   }
+  sessionStorage.setItem(SELECTED_KEY, selected)
   renderList()
   renderEditor()
 }
@@ -148,6 +151,7 @@ function renderList() {
       el('small', {}, p.enabled ? `${p.queries.length} requête(s)` : 'désactivé'))
     btn.addEventListener('click', () => {
       selected = p.key
+      sessionStorage.setItem(SELECTED_KEY, selected)
       renderList()
       renderEditor()
     })
@@ -241,7 +245,8 @@ function renderEditor() {
   })
 
   form.append(...([
-    el('h2', {}, isNew ? 'Nouveau type de recherche' : `${p.icon} ${p.label}`.trim()),
+    el('h2', {}, isNew ? 'Nouveau type de recherche'
+      : el('span', { className: 'editing' }, 'Réglages du type ', el('strong', {}, `${p.icon} ${p.label}`.trim()))),
     !info.searxng && el('p', { className: 'warning' }, "SearXNG n'est pas configuré (SEARXNG_URL) : les boutons ne s'affichent pas dans l'app."),
     el('div', { className: 'row' },
       field('Libellé du bouton', label),
