@@ -1,6 +1,7 @@
 """SearXNG (instance privée) : recherche web des versions ebook / livre audio… d'un livre,
 selon les types de recherche configurés dans l'administration."""
 import asyncio
+import re
 from urllib.parse import urlsplit
 
 import httpx
@@ -21,6 +22,7 @@ class WebLink(BaseModel):
     domain: str
     query: int = 0  # index de la requête qui l'a trouvé
     preferred: bool = False
+    duration: int | None = None  # minutes, si connue
 
 
 class QueryRun(BaseModel):
@@ -34,6 +36,7 @@ class WebLinks(BaseModel):
     label: str
     queries: list[QueryRun]
     results: list[WebLink]
+    too_short: int = 0  # résultats masqués par la durée minimale
 
 
 def _host(url: str) -> str:
@@ -46,6 +49,55 @@ def _matches(host: str, domains: list[str]) -> int | None:
         if host == d or host.endswith("." + d):
             return i
     return None
+
+
+# Durées écrites dans les pages : « 12 h 03 min », « Durée : 5 heures et 2 minutes »,
+# « 10 hrs and 5 mins », « 45 min », « Durée : 7:32:00 »
+_HM = re.compile(r"\b(\d{1,3})\s*(?:h|hrs?|heures?|hours?)\.?\s*(?:et|and|,)?\s*(\d{1,2})\s*(?:mi?n|minutes?|mins?)?\b", re.I)
+_H = re.compile(r"\b(\d{1,3})\s*(?:heures?|hours?|hrs?)\b", re.I)
+_M = re.compile(r"\b(\d{1,4})\s*(?:mi?n|minutes?|mins?)\b", re.I)
+_CLOCK = re.compile(r"(?:dur[ée]e|duration|length|longueur)\s*:?\s*(\d{1,3}):(\d{2})(?::(\d{2}))?", re.I)
+
+
+def _clock(value: str) -> int | None:
+    """« 1:02:03 » / « 12:34 » (h:m:s ou m:s) → minutes."""
+    parts = [int(p) for p in value.strip().split(":") if p.isdigit()]
+    if len(parts) == 3:
+        return parts[0] * 60 + parts[1] + round(parts[2] / 60)
+    if len(parts) == 2:
+        return parts[0] + round(parts[1] / 60)
+    return None
+
+
+def duration(result: dict) -> int | None:
+    """Durée en minutes d'un résultat SearXNG : champ « length » des vidéos, sinon le texte."""
+    length = result.get("length")
+    if isinstance(length, (int, float)) and length > 0:
+        return round(length / 60)
+    if isinstance(length, str) and length.strip():
+        iso = re.fullmatch(r"P?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", length.strip(), re.I)
+        if ":" in length:
+            if (m := _clock(length)) is not None:
+                return m
+        elif iso and any(iso.groups()):
+            h, m, s = (int(g or 0) for g in iso.groups())
+            return h * 60 + m + round(s / 60)
+    text = f"{result.get('title') or ''} {result.get('content') or ''}"
+    if m := _CLOCK.search(text):
+        return int(m[1]) * 60 + int(m[2])  # durée d'un livre audio : h:mm
+    if m := _HM.search(text):
+        return int(m[1]) * 60 + int(m[2])
+    if m := _H.search(text):
+        return int(m[1]) * 60
+    if m := _M.search(text):
+        return int(m[1])
+    return None
+
+
+def too_short(minutes: int | None, profile: LinkProfile) -> bool:
+    if not profile.min_duration:
+        return False
+    return minutes < profile.min_duration if minutes is not None else profile.require_duration
 
 
 def blocked(url: str) -> bool:
@@ -89,17 +141,17 @@ async def run_profile(client: httpx.AsyncClient, base_url: str, book: Book, prof
                 runs[i].error = type(exc).__name__
                 continue
             runs[i].count = len(ans)
-            usable = [(i, r) for r in ans if r.get("url") and not blocked(r["url"])
-                      and _matches(_host(r["url"]), profile.exclude_domains) is None]
-            raw += usable
-            if usable:
+            raw += [(i, r) for r in ans]
+            if any(r.get("url") and not blocked(r["url"])
+                   and _matches(_host(r["url"]), profile.exclude_domains) is None
+                   and not too_short(duration(r), profile) for r in ans):
                 break
 
     executed = [r for r in runs if r.count is not None or r.error]
     if executed and all(r.error for r in executed):
         raise httpx.HTTPError("SearXNG indisponible")
 
-    out, seen = [], set()
+    out, seen, short = [], set(), 0
     for i, r in raw:  # requêtes dans l'ordre, puis rang SearXNG
         url = r.get("url")
         if not url or url in seen or blocked(url):
@@ -108,10 +160,14 @@ async def run_profile(client: httpx.AsyncClient, base_url: str, book: Book, prof
         if _matches(host, profile.exclude_domains) is not None:
             continue
         seen.add(url)
+        minutes = duration(r)
+        if too_short(minutes, profile):
+            short += 1
+            continue
         out.append(WebLink(title=r.get("title") or url, url=url, content=r.get("content") or None,
-                           domain=host, query=i,
+                           domain=host, query=i, duration=minutes,
                            preferred=_matches(host, profile.prefer_domains) is not None))
     # sites préférés d'abord (dans l'ordre de la liste), le reste dans l'ordre trouvé
     rank = {id(x): _matches(x.domain, profile.prefer_domains) for x in out}
     out.sort(key=lambda x: rank[id(x)] if rank[id(x)] is not None else len(profile.prefer_domains))
-    return WebLinks(kind=profile.key, label=profile.label, queries=runs, results=out[: profile.max_results])
+    return WebLinks(kind=profile.key, label=profile.label, queries=runs, results=out[: profile.max_results], too_short=short)

@@ -27,6 +27,7 @@ L'administration (protégée par `ADMIN_PASSWORD`) gère les **types de recherch
 - **exécution** : toutes les requêtes en parallèle (résultats fusionnés, dédoublonnés) ou l'une après l'autre jusqu'à obtenir des résultats ;
 - langue, catégories et moteurs SearXNG, nombre maximal de résultats ;
 - **sites mis en avant** (affichés en premier) et **sites exclus** ;
+- **durée minimale** : un résultat plus court (extrait, bande-annonce) est masqué ; la durée vient des vidéos (catégorie `videos`) ou du texte de la page (« Durée : 11 h 02 min ») ;
 - bouton **Tester** : exécute le type (même non enregistré) sur un livre et montre chaque requête envoyée et les liens retenus.
 
 Les types Ebook et Audiobook sont créés par défaut. Modifier un type invalide son cache. Sans `ADMIN_PASSWORD`, l'administration est désactivée.

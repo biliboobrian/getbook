@@ -56,6 +56,9 @@ class LinkProfile(BaseModel):
     max_results: int = Field(default=15, ge=1, le=50)
     prefer_domains: list[str] = Field(default_factory=list, max_length=50)
     exclude_domains: list[str] = Field(default_factory=list, max_length=200)
+    # durée minimale (minutes) : résultat plus court masqué (extraits, bandes-annonces) ; 0 = pas de filtre
+    min_duration: int = Field(default=0, ge=0, le=6000)
+    require_duration: bool = False  # masquer aussi les résultats dont la durée est inconnue
 
     @field_validator("queries")
     @classmethod

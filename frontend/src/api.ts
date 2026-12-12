@@ -95,6 +95,7 @@ export interface WebLink {
   domain: string
   query: number
   preferred: boolean
+  duration: number | null
 }
 
 export interface QueryRun {
@@ -108,6 +109,7 @@ export interface WebLinks {
   label: string
   queries: QueryRun[]
   results: WebLink[]
+  too_short: number
 }
 
 const KINDS_STORE = 'getbook:link-kinds'
@@ -133,4 +135,11 @@ export async function fetchLinkKinds(): Promise<LinkKind[]> {
 
 export function getLinks(id: string, kind: string, lang: string): Promise<WebLinks> {
   return get(`/api/books/${encodeURIComponent(id)}/links/${encodeURIComponent(kind)}?${new URLSearchParams({ lang })}`)
+}
+
+/** 725 → « 12 h 05 », 45 → « 45 min » */
+export function formatDuration(minutes: number): string {
+  const h = Math.floor(minutes / 60)
+  const m = minutes % 60
+  return h ? `${h} h ${String(m).padStart(2, '0')}` : `${m} min`
 }

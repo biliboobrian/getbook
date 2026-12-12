@@ -1,6 +1,7 @@
 import './style.css'
 import { registerSW } from 'virtual:pwa-register'
 import {
+  formatDuration,
   ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getLinks, recallBook, rememberBook,
   searchBooks, type Book, type LinkKind, type WebLinks,
 } from './api'
@@ -199,7 +200,7 @@ function renderLinks(container: HTMLElement) {
     el('ul', { className: 'weblinks' }, ...results.map((r) =>
       el('li', {},
         el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer' }, r.title),
-        el('small', {}, r.domain),
+        el('small', {}, r.domain, r.duration ? ` · ⏱ ${formatDuration(r.duration)}` : ''),
         r.content && el('p', {}, r.content),
       ))),
   )

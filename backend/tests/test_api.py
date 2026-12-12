@@ -704,3 +704,36 @@ def test_book_page_prefers_fresh_source_data(client):
     app.state.db.save_books([Book(id="old", title="Mauvais titre", isbn_13="9782070360024", page_count=1)])
     b = c.get("/api/books/9782070360024").json()
     assert b["title"] == "L'Étranger" and b["page_count"] == 185
+
+
+def test_duration_parsing():
+    from app.sources.searxng import duration
+    assert duration({"length": "1:02:40"}) == 63
+    assert duration({"length": "3:20"}) == 3
+    assert duration({"length": 5400}) == 90
+    assert duration({"length": "PT2H5M"}) == 125
+    assert duration({"title": "Les Évadées", "content": "Durée : 12 h 03 min. Lu par…"}) == 723
+    assert duration({"content": "Length: 10 hrs and 5 mins"}) == 605
+    assert duration({"content": "Durée : 7:32:00"}) == 452
+    assert duration({"content": "Extrait de 4 minutes"}) == 4
+    assert duration({"content": "Écoutez 9 heures de lecture"}) == 540
+    assert duration({"title": "Les Évadées - Fnac", "content": "Livre audio CD"}) is None
+
+
+def test_min_duration_hides_short_results(client, monkeypatch):
+    results = {"results": [
+        {"title": "Les Évadées - extrait", "url": "https://www.youtube.com/watch?v=a", "length": "4:12"},
+        {"title": "Les Évadées livre audio", "url": "https://www.audible.fr/x", "content": "Durée : 11 h et 2 min"},
+        {"title": "Les Évadées - Fnac", "url": "https://www.fnac.com/y", "content": "CD audio"},
+    ]}
+    c = searx_client(client, monkeypatch, answer=lambda q: results)
+    p = c.get("/api/admin/profiles", headers=ADMIN).json()[1]  # audiobook
+    p.update(queries=["{title} livre audio"], min_duration=60)
+    c.put("/api/admin/profiles/audiobook", json=p, headers=ADMIN)
+    body = c.get("/api/books/9782070360024/links/audiobook").json()
+    assert [(x["domain"], x["duration"]) for x in body["results"]] == [("audible.fr", 662), ("fnac.com", None)]
+    assert body["too_short"] == 1
+    p["require_duration"] = True  # durée inconnue : masqué aussi
+    c.put("/api/admin/profiles/audiobook", json=p, headers=ADMIN)
+    body = c.get("/api/books/9782070360024/links/audiobook").json()
+    assert [x["domain"] for x in body["results"]] == ["audible.fr"] and body["too_short"] == 2

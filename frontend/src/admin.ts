@@ -1,6 +1,6 @@
 import './style.css'
 import './admin.css'
-import type { Book, WebLinks } from './api'
+import { formatDuration, type Book, type WebLinks } from './api'
 
 // ---------- Types (miroir de l'API /api/admin) ----------
 interface LinkProfile {
@@ -17,6 +17,8 @@ interface LinkProfile {
   max_results: number
   prefer_domains: string[]
   exclude_domains: string[]
+  min_duration: number
+  require_duration: boolean
 }
 
 interface AdminInfo {
@@ -115,7 +117,7 @@ let selected: string | null = null // clé du type édité ; '' = nouveau
 const EMPTY: LinkProfile = {
   key: '', label: '', icon: '🔎', enabled: true, order: 10, queries: ['"{title}" {author} '],
   mode: 'all', language: 'auto', categories: 'general', engines: '', max_results: 15,
-  prefer_domains: [], exclude_domains: [],
+  prefer_domains: [], exclude_domains: [], min_duration: 0, require_duration: false,
 }
 
 async function start() {
@@ -177,6 +179,8 @@ function renderEditor() {
   const maxResults = el('input', { type: 'number', value: String(p.max_results), min: '1', max: '50', className: 'narrow' })
   const prefer = el('textarea', { value: p.prefer_domains.join('\n'), rows: 4, spellcheck: false })
   const exclude = el('textarea', { value: p.exclude_domains.join('\n'), rows: 4, spellcheck: false })
+  const minDuration = el('input', { type: 'number', value: String(p.min_duration), min: '0', max: '6000', className: 'narrow' })
+  const requireDuration = el('input', { type: 'checkbox', checked: p.require_duration })
 
   // insertion d'une variable à la position du curseur dans les requêtes
   const chips = el('div', { className: 'chips' }, ...Object.entries(info.fields).map(([name, desc]) => {
@@ -196,6 +200,8 @@ function renderEditor() {
     language: language.value.trim() || 'auto', categories: categories.value.trim() || 'general',
     engines: engines.value.trim(), max_results: Number(maxResults.value) || 15,
     prefer_domains: lines(prefer), exclude_domains: lines(exclude),
+    min_duration: Math.max(0, Math.round(Number(minDuration.value) || 0)),
+    require_duration: requireDuration.checked,
   })
 
   const status = el('p', { className: 'status', role: 'status' })
@@ -259,6 +265,15 @@ function renderEditor() {
       el('div', { className: 'row' },
         field('Sites mis en avant (dans cet ordre)', prefer, 'un domaine par ligne, ex. audible.fr'),
         field('Sites exclus', exclude, 'un domaine par ligne ; les sites pirates sont toujours exclus'))),
+    el('fieldset', {},
+      el('legend', {}, 'Durée'),
+      el('div', { className: 'row' },
+        field('Minimum (min)', minDuration, '0 = aucun filtre'),
+        el('label', { className: 'field checkbox' }, requireDuration,
+          el('span', {}, 'Masquer aussi les résultats de durée inconnue'))),
+      el('small', { className: 'muted' },
+        "Un résultat plus court n'est pas affiché (extraits, bandes-annonces…). La durée vient des vidéos " +
+        '(catégorie « videos ») ou du texte de la page (« Durée : 11 h 02 min »). 600 = 10 h.')),
     el('div', { className: 'actions' }, saveBtn, deleteBtn),
     status,
     testPanel(read),
@@ -313,12 +328,14 @@ function renderTest(book: Book, links: WebLinks): HTMLElement {
   const results = el('ul', { className: 'results' }, ...links.results.map((r) =>
     el('li', {},
       el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer' }, r.title),
-      el('small', {}, r.domain, r.preferred ? ' · ★ mis en avant' : '', ` · requête ${r.query + 1}`),
+      el('small', {}, r.domain, r.duration ? ` · ⏱ ${formatDuration(r.duration)}` : '',
+        r.preferred ? ' · ★ mis en avant' : '', ` · requête ${r.query + 1}`),
       r.content && el('p', {}, r.content))))
   return el('div', {},
     el('p', {}, 'Livre : ', el('strong', {}, book.title), book.authors.length ? ` — ${book.authors.join(', ')}` : ''),
     el('h3', {}, 'Requêtes envoyées'), queries,
-    el('h3', {}, `${links.results.length} lien(s) retenu(s)`), results)
+    el('h3', {}, `${links.results.length} lien(s) retenu(s)`
+      + (links.too_short ? ` — ${links.too_short} masqué(s) car trop court(s)` : '')), results)
 }
 
 // ---------- Démarrage ----------
