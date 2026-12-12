@@ -8,10 +8,11 @@
   </head>
   <body>
     <header class="topbar">
-      <h1>GetBook</h1>
+      <a href="/" class="brand" data-link>GetBook</a>
       <button id="install-btn" class="install" hidden>Installer</button>
     </header>
-    <main>
+
+    <main id="search-view">
       <form id="search-form" class="search" role="search">
         <input id="q" name="q" type="search" placeholder="Titre, auteur ou ISBN…" autocomplete="off" required />
         <select id="lang" name="lang" aria-label="Langue">
@@ -26,10 +27,7 @@
       <button id="more" class="more" hidden>Plus de résultats</button>
     </main>
 
-    <dialog id="detail" class="detail">
-      <form method="dialog"><button class="close" aria-label="Fermer">×</button></form>
-      <div id="detail-body"></div>
-    </dialog>
+    <main id="book-view" hidden></main>
 
     <p id="offline" class="offline" hidden>Hors ligne</p>
     <script type="module" src="/src/main.ts"></script>

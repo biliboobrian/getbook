@@ -65,6 +65,16 @@ async def search(
     return [b for d in resp.json().get("docs", []) if (b := parse_doc(d, lang))]
 
 
+async def get(client: httpx.AsyncClient, work: str, lang: str | None) -> Book | None:
+    params: dict[str, str] = {"q": f"key:/works/{work}", "fields": FIELDS}
+    if lang in LANGS:
+        params["lang"] = lang
+    resp = await client.get(f"{BASE}/search.json", params=params)
+    resp.raise_for_status()
+    docs = resp.json().get("docs", [])
+    return parse_doc(docs[0], lang) if docs else None
+
+
 async def work_description(client: httpx.AsyncClient, work: str) -> str | None:
     resp = await client.get(f"{BASE}/works/{work}.json")
     if resp.status_code == 404:

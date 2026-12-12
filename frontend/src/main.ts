@@ -1,20 +1,23 @@
 import './style.css'
 import { registerSW } from 'virtual:pwa-register'
-import { fetchDescription, searchBooks, type Book } from './api'
+import { ApiError, bookKey, getBook, recallBook, rememberBook, searchBooks, type Book } from './api'
 
 registerSW({ immediate: true })
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector<T>(sel)!
+const searchView = $<HTMLElement>('#search-view')
+const bookView = $<HTMLElement>('#book-view')
 const form = $<HTMLFormElement>('#search-form')
 const input = $<HTMLInputElement>('#q')
 const lang = $<HTMLSelectElement>('#lang')
 const status = $<HTMLParagraphElement>('#status')
 const list = $<HTMLUListElement>('#results')
 const more = $<HTMLButtonElement>('#more')
-const dialog = $<HTMLDialogElement>('#detail')
-const detailBody = $<HTMLDivElement>('#detail-body')
 const installBtn = $<HTMLButtonElement>('#install-btn')
 const offline = $<HTMLParagraphElement>('#offline')
+
+const SOURCE_NAMES: Record<string, string> = { google_books: 'Google Books', bnf: 'BnF', openlibrary: 'Open Library' }
+const LANG_NAMES: Record<string, string> = { fr: 'Français', en: 'Anglais', de: 'Allemand', es: 'Espagnol', it: 'Italien', pt: 'Portugais' }
 
 // --- Installation PWA ---
 let deferredPrompt: (Event & { prompt: () => Promise<void> }) | null = null
@@ -38,37 +41,84 @@ window.addEventListener('offline', updateOnline)
 updateOnline()
 
 // --- Helpers DOM ---
+type Child = Node | string | null | undefined | false
 function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K, props: Partial<HTMLElementTagNameMap[K]> = {}, ...children: (Node | string)[]
+  tag: K, props: Partial<HTMLElementTagNameMap[K]> = {}, ...children: Child[]
 ): HTMLElementTagNameMap[K] {
   const node = Object.assign(document.createElement(tag), props)
-  node.append(...children)
+  node.append(...children.filter((c): c is Node | string => !!c))
   return node
 }
 
 function cover(book: Book, big = false): HTMLElement {
+  const placeholder = () => el('div', { className: 'cover placeholder' }, book.title.slice(0, 1))
   const src = big ? book.cover_url ?? book.thumbnail_url : book.thumbnail_url ?? book.cover_url
-  if (!src) return el('div', { className: 'cover placeholder' }, book.title.slice(0, 1))
-  const img = el('img', { className: 'cover', src, alt: `Jaquette de ${book.title}`, loading: 'lazy' })
+  if (!src) return placeholder()
+  const img = el('img', { className: 'cover', src, alt: `Jaquette de ${book.title}`, loading: big ? 'eager' : 'lazy' })
   img.referrerPolicy = 'no-referrer'
-  img.onerror = () => img.replaceWith(el('div', { className: 'cover placeholder' }, book.title.slice(0, 1)))
+  img.onerror = () => {
+    // grande image indisponible : on tente la vignette, sinon un visuel par défaut
+    if (big && book.thumbnail_url && img.src !== book.thumbnail_url) img.src = book.thumbnail_url
+    else img.replaceWith(placeholder())
+  }
   return img
 }
 
-const SOURCE_NAMES: Record<string, string> = { google_books: 'Google Books', bnf: 'BnF', openlibrary: 'Open Library' }
+// --- Navigation (adresses /livre/… partageables, bouton retour) ---
+function navigate(path: string, state: object = {}) {
+  history.pushState(state, '', path)
+  route()
+}
 
-// --- Résultats ---
-let state = { q: '', lang: 'fr', page: 1, books: [] as Book[] }
+document.addEventListener('click', (e) => {
+  const a = (e.target as HTMLElement).closest<HTMLAnchorElement>('a[data-link]')
+  if (!a || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return
+  e.preventDefault()
+  navigate(a.getAttribute('href')!)
+})
+window.addEventListener('popstate', route)
+
+function route() {
+  const match = location.pathname.match(/^\/livre\/([^/]+)\/?$/)
+  if (match) {
+    searchView.hidden = true
+    bookView.hidden = false
+    window.scrollTo(0, 0)
+    showBook(decodeURIComponent(match[1]))
+  } else {
+    bookView.hidden = true
+    searchView.hidden = false
+    document.title = 'GetBook'
+    const params = new URLSearchParams(location.search)
+    const q = params.get('q')
+    const l = params.get('lang') ?? 'fr'
+    if (q && (q !== state.q || l !== state.lang)) {
+      input.value = q
+      lang.value = l
+      startSearch(q, l, false)
+    }
+    if (state.scroll) requestAnimationFrame(() => window.scrollTo(0, state.scroll))
+  }
+}
+
+// --- Recherche ---
+let state = { q: '', lang: 'fr', page: 1, books: [] as Book[], scroll: 0 }
 
 function card(book: Book): HTMLLIElement {
-  const btn = el('button', { className: 'card', type: 'button' },
+  const a = el('a', { className: 'card', href: `/livre/${encodeURIComponent(bookKey(book))}` },
     cover(book),
     el('strong', { className: 'title' }, book.title),
     el('span', { className: 'meta' }, book.authors.join(', ') || 'Auteur inconnu'),
     el('span', { className: 'meta' }, [book.publisher, book.published_date].filter(Boolean).join(' · ')),
   )
-  btn.addEventListener('click', () => openDetail(book))
-  return el('li', {}, btn)
+  a.addEventListener('click', (e) => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return // nouvel onglet : laisser faire
+    e.preventDefault()
+    rememberBook(book)
+    state.scroll = window.scrollY
+    navigate(a.getAttribute('href')!, { fromSearch: true })
+  })
+  return el('li', {}, a)
 }
 
 async function runSearch(append = false) {
@@ -90,12 +140,14 @@ async function runSearch(append = false) {
   }
 }
 
-function startSearch(q: string, l: string) {
-  state = { q, lang: l, page: 1, books: [] }
-  const url = new URL(location.href)
-  url.searchParams.set('q', q)
-  url.searchParams.set('lang', l)
-  history.replaceState(null, '', url)
+function startSearch(q: string, l: string, updateUrl = true) {
+  state = { q, lang: l, page: 1, books: [], scroll: 0 }
+  if (updateUrl) {
+    const url = new URL('/', location.origin)
+    url.searchParams.set('q', q)
+    url.searchParams.set('lang', l)
+    history.replaceState(null, '', url)
+  }
   runSearch()
 }
 
@@ -109,67 +161,91 @@ more.addEventListener('click', () => {
   runSearch(true)
 })
 
-// --- Fiche détaillée ---
-function row(label: string, value: string | number | null | undefined): Node[] {
-  return value ? [el('dt', {}, label), el('dd', {}, String(value))] : []
+// --- Page livre ---
+let currentKey = ''
+
+function row(label: string, value: Child): Node[] {
+  return value ? [el('dt', {}, label), el('dd', {}, value)] : []
 }
 
-function openDetail(book: Book) {
-  const synopsis = el('p', { className: 'synopsis' }, book.description ?? 'Pas de synopsis disponible.')
+function renderBook(book: Book, loading: boolean) {
+  document.title = `${book.title} — GetBook`
+  const fromSearch = (history.state as { fromSearch?: boolean } | null)?.fromSearch
+  const back = el('a', { className: 'back', href: '/' }, '← ' + (fromSearch ? 'Retour aux résultats' : 'Nouvelle recherche'))
+  back.addEventListener('click', (e) => {
+    e.preventDefault()
+    if (fromSearch) history.back()
+    else navigate('/')
+  })
+
   const copyBtn = el('button', { type: 'button' }, 'Copier les métadonnées (JSON)')
   copyBtn.addEventListener('click', async () => {
     await navigator.clipboard.writeText(JSON.stringify(book, null, 2))
     copyBtn.textContent = 'Copié ✓'
   })
-  const links = Object.entries(book.links).map(([k, href]) =>
-    el('a', { href, target: '_blank', rel: 'noopener noreferrer' }, SOURCE_NAMES[k] ?? k))
+  const shareBtn = 'share' in navigator
+    ? el('button', { type: 'button', className: 'secondary' }, 'Partager')
+    : null
+  shareBtn?.addEventListener('click', () => navigator.share({ title: book.title, url: location.href }).catch(() => {}))
 
-  detailBody.replaceChildren(
-    el('div', { className: 'detail-head' },
-      cover(book, true),
-      el('div', {},
-        el('h2', {}, book.title),
-        book.subtitle ? el('p', { className: 'subtitle' }, book.subtitle) : '',
+  const links = Object.entries(book.links).map(([k, href]) =>
+    el('a', { href, target: '_blank', rel: 'noopener noreferrer' }, `Voir sur ${SOURCE_NAMES[k] ?? k}`))
+
+  const synopsis = book.description
+    ? el('p', { className: 'synopsis' }, book.description)
+    : el('p', { className: 'synopsis muted' }, loading ? 'Chargement du synopsis…' : 'Pas de synopsis disponible.')
+
+  bookView.replaceChildren(...([
+    back,
+    el('article', { className: 'book' },
+      el('div', { className: 'book-cover' }, cover(book, true)),
+      el('div', { className: 'book-info' },
+        el('h1', {}, book.title),
+        book.subtitle && el('p', { className: 'subtitle' }, book.subtitle),
         el('p', { className: 'authors' }, book.authors.join(', ') || 'Auteur inconnu'),
         el('dl', {},
           ...row('Éditeur', book.publisher),
           ...row('Publication', book.published_date),
+          ...row('Pages', book.page_count ? String(book.page_count) : null),
+          ...row('Langue', book.language ? LANG_NAMES[book.language] ?? book.language : null),
           ...row('ISBN-13', book.isbn_13),
           ...row('ISBN-10', book.isbn_10),
-          ...row('Pages', book.page_count),
-          ...row('Langue', book.language),
-          ...row('Genres', book.categories.join(', ')),
           ...row('Sources', book.sources.map((s) => SOURCE_NAMES[s] ?? s).join(', ')),
         ),
+        book.categories.length > 0 &&
+          el('ul', { className: 'tags' }, ...book.categories.map((c) => el('li', {}, c))),
+        el('div', { className: 'actions' }, copyBtn, shareBtn),
       ),
     ),
-    el('h3', {}, 'Synopsis'),
-    synopsis,
-    el('div', { className: 'actions' }, copyBtn, ...links),
-  )
-  dialog.showModal()
+    el('section', { className: 'book-synopsis' }, el('h2', {}, 'Synopsis'), synopsis),
+    links.length > 0 && el('p', { className: 'links' }, ...links),
+    loading && el('p', { className: 'status' }, 'Mise à jour des informations…'),
+  ].filter((c): c is HTMLElement => !!c)))
+}
 
-  // Synopsis manquant : on tente Open Library (description de l'œuvre)
-  if (!book.description && book.openlibrary_work) {
-    synopsis.textContent = 'Chargement du synopsis…'
-    fetchDescription(book.openlibrary_work)
-      .then((d) => {
-        book.description = d
-        synopsis.textContent = d ?? 'Pas de synopsis disponible.'
-      })
-      .catch(() => (synopsis.textContent = 'Pas de synopsis disponible.'))
+async function showBook(key: string) {
+  currentKey = key
+  const known = recallBook(key)
+  if (known) renderBook(known, true)
+  else bookView.replaceChildren(el('p', { className: 'status' }, 'Chargement…'))
+
+  try {
+    const full = await getBook(key, state.lang || 'fr')
+    if (currentKey !== key) return // l'utilisateur est déjà ailleurs
+    rememberBook(full)
+    renderBook(full, false)
+  } catch (err) {
+    if (currentKey !== key) return
+    if (known) renderBook(known, false) // on garde ce qu'on a (hors ligne, source en panne…)
+    else {
+      const msg = err instanceof ApiError && err.status === 404 ? 'Livre introuvable.' : 'Impossible de charger ce livre.'
+      bookView.replaceChildren(
+        el('a', { className: 'back', href: '/', }, '← Nouvelle recherche'),
+        el('p', { className: 'status' }, msg),
+      )
+      bookView.querySelector('a')!.setAttribute('data-link', '')
+    }
   }
 }
 
-dialog.addEventListener('click', (e) => {
-  if (e.target === dialog) dialog.close() // clic hors de la fiche
-})
-
-// --- Recherche depuis l'URL (?q=...&lang=...) ---
-const params = new URLSearchParams(location.search)
-const initial = params.get('q')
-if (initial) {
-  input.value = initial
-  lang.value = params.get('lang') ?? 'fr'
-  startSearch(initial, lang.value)
-}
+route()

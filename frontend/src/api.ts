@@ -26,9 +26,15 @@ export interface SearchResponse {
 
 const API_URL = (import.meta.env.VITE_API_URL ?? '').replace(/\/$/, '')
 
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message)
+  }
+}
+
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(`${API_URL}${path}`)
-  if (!res.ok) throw new Error(`Erreur API (${res.status})`)
+  if (!res.ok) throw new ApiError(res.status, `Erreur API (${res.status})`)
   return res.json()
 }
 
@@ -37,7 +43,40 @@ export function searchBooks(q: string, lang: string, page = 1): Promise<SearchRe
   return get(`/api/books?${params}`)
 }
 
-export async function fetchDescription(work: string): Promise<string | null> {
-  const r = await get<{ description: string | null }>(`/api/openlibrary/works/${work}/description`)
-  return r.description
+export function getBook(id: string, lang: string): Promise<Book> {
+  return get(`/api/books/${encodeURIComponent(id)}?${new URLSearchParams({ lang })}`)
+}
+
+/** Identifiant utilisé dans l'adresse de la page : ISBN si possible (partageable). */
+export function bookKey(book: Book): string {
+  return book.isbn_13 ?? book.isbn_10 ?? book.id
+}
+
+// --- Livres consultés, gardés sur l'appareil (rechargement, hors ligne) ---
+const STORE = 'getbook:books'
+const MAX_STORED = 200
+
+function readStore(): Record<string, Book> {
+  try {
+    return JSON.parse(localStorage.getItem(STORE) ?? '{}')
+  } catch {
+    return {}
+  }
+}
+
+export function rememberBook(book: Book): void {
+  const store = readStore()
+  delete store[bookKey(book)]
+  store[bookKey(book)] = book
+  const keys = Object.keys(store)
+  for (const k of keys.slice(0, Math.max(0, keys.length - MAX_STORED))) delete store[k]
+  try {
+    localStorage.setItem(STORE, JSON.stringify(store))
+  } catch {
+    /* stockage plein ou indisponible : sans conséquence */
+  }
+}
+
+export function recallBook(key: string): Book | undefined {
+  return readStore()[key]
 }

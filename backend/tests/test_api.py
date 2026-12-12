@@ -143,3 +143,39 @@ def test_fuzzy_helpers():
     # titre principal exact d'abord, puis le plus récent
     assert rerank([other, levadee, envolee, fritz, levy], "les évadée") == [levy, fritz, levadee, envolee, other]
     assert tolerant_cql("Les évadées") == '(bib.title all "evadee*" or bib.author all "evadee*")'
+
+
+def test_get_book_by_isbn_merges_and_adds_description(client):
+    r = client().get("/api/books/9782070360024")
+    assert r.status_code == 200
+    b = r.json()
+    assert b["title"] == "L'Étranger"
+    assert b["sources"] == ["google_books", "openlibrary"]
+    assert b["page_count"] == 185
+
+
+def test_get_book_by_openlibrary_id(client):
+    r = client().get("/api/books/ol-OL1W")
+    assert r.status_code == 200
+    b = r.json()
+    # enrichi par la recherche ISBN (Google), synopsis présent
+    assert "google_books" in b["sources"] and "openlibrary" in b["sources"]
+    assert b["description"]
+
+
+def test_get_book_not_found(client):
+    assert client().get("/api/books/bnf-inconnu").status_code == 404
+
+
+def test_spa_fallback(tmp_path):
+    from fastapi import FastAPI
+    from app.main import SPAStaticFiles
+
+    (tmp_path / "index.html").write_text("<html>app</html>")
+    (tmp_path / "app.js").write_text("js")
+    spa = FastAPI()
+    spa.mount("/", SPAStaticFiles(directory=tmp_path, html=True))
+    with TestClient(spa) as c:
+        assert c.get("/livre/9782070360024").text == "<html>app</html>"
+        assert c.get("/app.js").text == "js"
+        assert c.get("/api/inconnu").status_code == 404

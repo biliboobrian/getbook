@@ -69,3 +69,12 @@ async def search(
     resp = await client.get(API, params=params)
     resp.raise_for_status()
     return [b for b in map(parse_volume, resp.json().get("items", [])) if b]
+
+
+async def get(client: httpx.AsyncClient, volume_id: str, api_key: str | None) -> Book | None:
+    params = {"key": api_key} if api_key else {}
+    resp = await client.get(f"{API}/{volume_id}", params=params)
+    if resp.status_code == 404:
+        return None
+    resp.raise_for_status()
+    return parse_volume(resp.json())

@@ -8,11 +8,12 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi import Path as PathParam
 from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import get_settings
 from .fuzzy import rerank
 from .merge import merge
-from .models import DescriptionResponse, SearchResponse
+from .models import Book, DescriptionResponse, SearchResponse
 from .sources import bnf, google, openlibrary
 from .utils import TTLCache, looks_like_isbn
 
@@ -40,6 +41,27 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+async def query_sources(
+    client: httpx.AsyncClient, q: str, isbn: str | None, lang: str | None, page: int, limit: int,
+) -> tuple[list[list[Book]], list[str]]:
+    """Interroge les 3 sources en parallèle ; une source en panne n'empêche pas les autres."""
+    names = ["Google Books", "BnF", "Open Library"]
+    results = await asyncio.gather(
+        google.search(client, q, isbn, lang, page, limit, settings.google_books_api_key),
+        bnf.search(client, q, isbn, lang, page, limit),
+        openlibrary.search(client, q, isbn, lang, page, limit),
+        return_exceptions=True,
+    )
+    lists, errors = [], []
+    for name, res in zip(names, results):
+        if isinstance(res, BaseException):
+            log.warning("%s en erreur : %r", name, res)
+            errors.append(f"{name} indisponible")
+        else:
+            lists.append(res)
+    return lists, errors
+
+
 @app.get("/api/books", response_model=SearchResponse)
 async def search_books(
     request: Request,
@@ -55,21 +77,7 @@ async def search_books(
         return cached
 
     isbn = looks_like_isbn(q)
-    client: httpx.AsyncClient = request.app.state.http
-    names = ["Google Books", "BnF", "Open Library"]
-    results = await asyncio.gather(
-        google.search(client, q, isbn, lang, page, limit, settings.google_books_api_key),
-        bnf.search(client, q, isbn, lang, page, limit),
-        openlibrary.search(client, q, isbn, lang, page, limit),
-        return_exceptions=True,
-    )
-    lists, errors = [], []
-    for name, res in zip(names, results):
-        if isinstance(res, BaseException):
-            log.warning("%s en erreur : %r", name, res)
-            errors.append(f"{name} indisponible")
-        else:
-            lists.append(res)
+    lists, errors = await query_sources(request.app.state.http, q, isbn, lang, page, limit)
     if not lists:
         raise HTTPException(status_code=502, detail="Aucune source disponible")
 
@@ -80,6 +88,48 @@ async def search_books(
     if not errors:
         cache.set(key, response)
     return response
+
+
+@app.get("/api/books/{book_id}", response_model=Book)
+async def get_book(
+    request: Request,
+    book_id: Annotated[str, PathParam(max_length=80, description="ISBN, gb-…, ol-OL…W")],
+    lang: Annotated[str | None, Query(max_length=5)] = "fr",
+) -> Book:
+    """Fiche complète d'un livre : toutes les sources interrogées par ISBN et fusionnées,
+    synopsis Open Library en complément si aucun autre n'en fournit."""
+    lang = lang or None
+    key = ("book", book_id, lang)
+    if cached := cache.get(key):
+        return cached
+
+    client: httpx.AsyncClient = request.app.state.http
+    book: Book | None = None
+    try:
+        if book_id.startswith("gb-"):
+            book = await google.get(client, book_id[3:], settings.google_books_api_key)
+        elif book_id.startswith("ol-"):
+            book = await openlibrary.get(client, book_id[3:], lang)
+    except httpx.HTTPError as exc:
+        log.warning("Lecture de %s en erreur : %r", book_id, exc)
+
+    isbn = looks_like_isbn(book_id) or (book and (book.isbn_13 or book.isbn_10))
+    errors: list[str] = []
+    if isbn:
+        lists, errors = await query_sources(client, isbn, isbn, lang, 1, 5)
+        merged = merge([book] if book else [], *lists)
+        book = merged[0] if merged else book
+    if book is None:
+        raise HTTPException(status_code=404, detail="Livre introuvable")
+
+    if not book.description and book.openlibrary_work:
+        try:
+            book.description = await openlibrary.work_description(client, book.openlibrary_work)
+        except httpx.HTTPError:
+            errors.append("Open Library indisponible")
+    if not errors:
+        cache.set(key, book)
+    return book
 
 
 @app.get("/api/openlibrary/works/{work}/description", response_model=DescriptionResponse)
@@ -93,7 +143,19 @@ async def work_description(
     return DescriptionResponse(work=work, description=desc)
 
 
+class SPAStaticFiles(StaticFiles):
+    """Fichiers du front ; toute autre adresse (ex. /livre/…) renvoie index.html."""
+
+    async def get_response(self, path: str, scope):
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            if exc.status_code != 404 or scope["path"].startswith("/api/"):
+                raise
+            return await super().get_response("index.html", scope)
+
+
 # Front compilé (PWA) servi à la racine, après les routes /api
 static = Path(settings.static_dir)
 if static.is_dir():
-    app.mount("/", StaticFiles(directory=static, html=True), name="front")
+    app.mount("/", SPAStaticFiles(directory=static, html=True), name="front")

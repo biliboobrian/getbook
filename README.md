@@ -42,10 +42,13 @@ La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derri�
 | Méthode | Route | Paramètres |
 |---|---|---|
 | GET | `/api/books` | `q` (titre, auteur ou ISBN, requis), `lang` (`fr` par défaut, vide = toutes), `page`, `limit` (20) |
+| GET | `/api/books/{id}` | fiche complète d'un livre (`id` = ISBN, `gb-…` ou `ol-OL…W`) : toutes les sources interrogées par ISBN et fusionnées |
 | GET | `/api/openlibrary/works/{OLxxxW}/description` | synopsis Open Library d'une œuvre |
 | GET | `/api/health` | — |
 
 Un ISBN-10 ou ISBN-13, avec ou sans tirets, déclenche une recherche exacte par ISBN.
+
+Chaque livre a sa page dans l'app : `/livre/<ISBN>` (ou `/livre/<id source>` sans ISBN), partageable et rechargeable. Les livres consultés sont gardés sur l'appareil.
 Si une source tombe, l'autre répond quand même (`errors` dans la réponse).
 
 ## Configuration
