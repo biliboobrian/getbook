@@ -1,3 +1,5 @@
+import shutil
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -95,9 +97,10 @@ def reset_throttles():
 @pytest.fixture
 def client():
     def make(**kw):
-        main.cache.data.clear()
         c = TestClient(app)
         c.__enter__()
+        app.state.db.clear()
+        shutil.rmtree(app.state.covers.dir, ignore_errors=True)
         app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler_factory(**kw)))
         return c
     return make
@@ -113,7 +116,7 @@ def test_search_merges_sources(client):
     assert b["sources"] == ["google_books", "openlibrary"]
     assert b["description"] == "Aujourd'hui, maman est morte."
     assert b["page_count"] == 185  # complété par Open Library
-    assert b["thumbnail_url"].startswith("https://") and "edge=curl" not in b["thumbnail_url"]
+    assert b["thumbnail_url"].startswith("/api/covers/")  # jaquette servie par le cache local
     assert b["openlibrary_work"] == "OL1W"
 
 
@@ -126,7 +129,9 @@ def test_bnf_record(client):
     assert b["isbn_13"] == "9782221243626"
     assert b["page_count"] == 387
     assert b["language"] == "fr"
-    assert "cb48853008g" in b["cover_url"]
+    assert b["cover_url"].startswith("/api/covers/")
+    stored, _ = app.state.db.get_book("9782221243626")  # URL d'origine conservée en base
+    assert "cb48853008g" in stored.cover_url
 
 
 def test_search_partial_failure(client):
@@ -222,7 +227,7 @@ def test_bnf_paused_after_connection_refused(client):
     app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     r1 = c.get("/api/books", params={"q": "camus"}).json()
     assert "BnF indisponible" in r1["errors"]
-    main.cache.data.clear()
+    app.state.db.clear()
     r2 = c.get("/api/books", params={"q": "peste"}).json()
     assert "BnF temporairement indisponible" in r2["errors"]
     assert len(calls) == 1  # plus aucun appel pendant la pause
@@ -241,7 +246,7 @@ def test_bnf_tolerant_query_only_when_needed(client):
     app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     c.get("/api/books", params={"q": "les évadée", "limit": 1})  # 1 résultat exact = limite
     assert len(bnf_queries) == 1
-    main.cache.data.clear()
+    app.state.db.clear()
     c.get("/api/books", params={"q": "les évadée", "limit": 5})  # moins que la limite
     assert len(bnf_queries) == 3 and "evadee*" in bnf_queries[-1]
 
@@ -302,3 +307,126 @@ def test_wikipedia_summary():
     # article sans rapport (pas un livre / mauvais auteur) : ignoré
     other = Book(id="y", title="L'Étranger", authors=["Inconnu Dupont"])
     assert asyncio.run(wikipedia.summary(c, other, "fr")) is None
+
+
+
+# ---------- cache serveur ----------
+
+def counting_handler(counter, **kw):
+    base = handler_factory(**kw)
+
+    def handler(req):
+        counter.append(req.url.host)
+        return base(req)
+    return handler
+
+
+def test_search_served_from_db_cache(client):
+    calls = []
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(counting_handler(calls)))
+    first = c.get("/api/books", params={"q": "Camus"}).json()
+    n = len(calls)
+    second = c.get("/api/books", params={"q": "  camus "}).json()  # même requête normalisée
+    assert len(calls) == n  # aucune source rappelée
+    assert first["books"] == second["books"]
+
+
+def test_stale_cache_used_when_all_sources_down(client):
+    import time as _time
+    c = client()
+    c.get("/api/books", params={"q": "camus"})
+    app.state.db.conn.execute("UPDATE searches SET expires_at = ?", (_time.time() - 1,))
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(
+        handler_factory(google_status=500, ol_status=500, bnf_status=500, sudoc_status=500)))
+    r = c.get("/api/books", params={"q": "camus"})
+    assert r.status_code == 200
+    assert "résultats en cache" in r.json()["errors"]
+    assert r.json()["books"]
+
+
+def test_book_page_served_from_db_cache(client):
+    calls = []
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(counting_handler(calls)))
+    first = c.get("/api/books/9782070360024").json()
+    n = len(calls)
+    assert c.get("/api/books/9782070360024").json() == first
+    assert len(calls) == n
+
+
+def test_db_never_loses_fields():
+    from app.models import Book
+    db = app.state.db if hasattr(app.state, "db") else None
+    with TestClient(app):
+        db = app.state.db
+        db.clear()
+        db.save_books([Book(id="a", title="T", isbn_13="9782221243626", description="Résumé", page_count=387)])
+        # nouvelle version plus pauvre (autre source, même ISBN) : rien n'est perdu
+        [m] = db.save_books([Book(id="b", title="T", isbn_13="9782221243626", publisher="Laffont")])
+        assert m.id == "a" and m.description == "Résumé" and m.page_count == 387 and m.publisher == "Laffont"
+
+
+def _png(w=400, h=600, color=(200, 30, 30)) -> bytes:
+    import io
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def test_cover_downloaded_compressed_and_cached(client):
+    from PIL import Image
+    import io
+    from app import covers
+    covers._throttles.clear()
+    png = _png()
+    calls = []
+
+    def handler(req):
+        if req.url.host == "books.google.com":
+            calls.append(req.url)
+            return httpx.Response(200, content=png, headers={"content-type": "image/png"})
+        return handler_factory()(req)
+
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    url = c.get("/api/books", params={"q": "camus"}).json()["books"][0]["cover_url"]
+    r = c.get(url)
+    assert r.status_code == 200 and r.headers["content-type"] == "image/webp"
+    assert "immutable" in r.headers["cache-control"]
+    img = Image.open(io.BytesIO(r.content))
+    assert img.format == "WEBP" and img.size == (400, 600)
+    thumb = Image.open(io.BytesIO(c.get(url.replace("-l.webp", "-s.webp")).content))
+    assert thumb.size[0] <= 220
+    assert len(r.content) < len(png)
+    c.get(url)
+    assert len(calls) == 1  # téléchargée une seule fois
+
+
+def test_missing_cover_not_refetched(client):
+    from app import covers
+    covers._throttles.clear()
+    calls = []
+
+    def handler(req):
+        if req.url.host == "books.google.com":
+            calls.append(1)
+            return httpx.Response(404)
+        return handler_factory()(req)
+
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    url = c.get("/api/books", params={"q": "camus"}).json()["books"][0]["cover_url"]
+    assert c.get(url).status_code == 404
+    n = len(calls)  # une tentative par URL candidate (grande, vignette)
+    assert c.get(url).status_code == 404
+    assert len(calls) == n  # pas de nouvel essai avant le délai
+    assert c.get("/api/covers/" + "0" * 24 + "-l.webp").status_code == 404  # inconnue
+
+
+def test_stats(client):
+    c = client()
+    c.get("/api/books", params={"q": "camus"})
+    s = c.get("/api/stats").json()
+    assert s["books"] >= 2 and s["searches"] == 1

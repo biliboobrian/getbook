@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
@@ -7,23 +8,29 @@ from typing import Annotated
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi import Path as PathParam
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import get_settings
-from .fuzzy import rerank
+from .covers import CoverStore, localize
+from .db import Database
+from .fuzzy import fold, rerank
 from .merge import add_isbn_covers, merge
 from .models import Book, DescriptionResponse, SearchResponse
 from .sources import bnf, google, openlibrary, sudoc, wikipedia
-from .utils import SourcePaused, TTLCache, looks_like_isbn
+from .utils import SourcePaused, looks_like_isbn
 
 log = logging.getLogger("getbook")
 settings = get_settings()
-cache = TTLCache(settings.cache_ttl)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    data = Path(settings.data_dir)
+    app.state.db = Database(data / "getbook.db")
+    app.state.covers = CoverStore(app.state.db, data / "covers")
+    await app.state.db.run(app.state.db.cleanup, settings.stale_keep)
     app.state.http = httpx.AsyncClient(
         timeout=settings.request_timeout,
         headers={"User-Agent": settings.full_user_agent},
@@ -31,6 +38,7 @@ async def lifespan(app: FastAPI):
     )
     yield
     await app.state.http.aclose()
+    app.state.db.close()
 
 
 app = FastAPI(title="getbook", version="0.1.0", lifespan=lifespan)
@@ -39,6 +47,13 @@ app = FastAPI(title="getbook", version="0.1.0", lifespan=lifespan)
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/api/stats")
+async def stats(request: Request) -> dict[str, int]:
+    """Contenu du cache serveur."""
+    db: Database = request.app.state.db
+    return await db.run(db.stats)
 
 
 async def query_sources(
@@ -65,6 +80,10 @@ async def query_sources(
     return lists, errors
 
 
+def search_key(q: str, lang: str | None, page: int, limit: int) -> str:
+    return f"{' '.join(fold(q).split())}|{lang or ''}|{page}|{limit}"
+
+
 @app.get("/api/books", response_model=SearchResponse)
 async def search_books(
     request: Request,
@@ -73,48 +92,60 @@ async def search_books(
     page: Annotated[int, Query(ge=1, le=20)] = 1,
     limit: Annotated[int, Query(ge=1, le=40)] = 20,
 ) -> SearchResponse:
+    """Recherche servie depuis le cache serveur tant qu'il est valide ; sinon les sources
+    sont interrogées et le résultat enregistré. Si toutes les sources tombent, la dernière
+    version connue est renvoyée."""
+    db: Database = request.app.state.db
     q = q.strip()
     lang = lang or None
-    key = (q.lower(), lang, page, limit)
-    if cached := cache.get(key):
-        return cached
+    key = search_key(q, lang, page, limit)
+    cached = await db.run(db.get_search, key)
+    if cached and cached[2]:
+        books, errors, _ = cached
+        return SearchResponse(query=q, books=[localize(b) for b in books], errors=errors)
 
     isbn = looks_like_isbn(q)
     lists, errors = await query_sources(request.app.state.http, q, isbn, lang, page, limit)
     if not lists:
+        if cached:  # cache périmé, mais mieux que rien
+            return SearchResponse(query=q, books=[localize(b) for b in cached[0]],
+                                  errors=errors + ["résultats en cache"])
         raise HTTPException(status_code=502, detail="Aucune source disponible")
 
     books = add_isbn_covers(merge(*lists))
     if not isbn:
         books = rerank(books, q)
-    response = SearchResponse(query=q, books=books, errors=errors)
-    if not errors:
-        cache.set(key, response)
-    return response
+    books = await db.run(db.save_books, books)
+    ttl = settings.search_ttl if not errors else settings.partial_search_ttl
+    await db.run(db.save_search, key, books, errors, ttl)
+    return SearchResponse(query=q, books=[localize(b) for b in books], errors=errors)
 
 
 @app.get("/api/books/{book_id}", response_model=Book)
 async def get_book(
     request: Request,
-    book_id: Annotated[str, PathParam(max_length=80, description="ISBN, gb-…, ol-OL…W")],
+    book_id: Annotated[str, PathParam(max_length=80, description="ISBN, gb-…, ol-OL…W, bnf-…, sudoc-…")],
     lang: Annotated[str | None, Query(max_length=5)] = "fr",
 ) -> Book:
     """Fiche complète d'un livre : toutes les sources interrogées par ISBN et fusionnées,
-    synopsis Open Library en complément si aucun autre n'en fournit."""
+    synopsis Open Library / Wikipédia en complément. Servie depuis le cache serveur tant
+    qu'elle est récente ; la version en cache est renvoyée si les sources tombent."""
+    db: Database = request.app.state.db
     lang = lang or None
-    key = ("book", book_id, lang)
-    if cached := cache.get(key):
-        return cached
+    stored = await db.run(db.get_book, book_id)
+    if stored and stored[1] and time.time() - stored[1] < settings.book_ttl:
+        return localize(stored[0])
 
     client: httpx.AsyncClient = request.app.state.http
-    book: Book | None = None
-    try:
-        if book_id.startswith("gb-"):
-            book = await google.get(client, book_id[3:], settings.google_books_api_key)
-        elif book_id.startswith("ol-"):
-            book = await openlibrary.get(client, book_id[3:], lang)
-    except httpx.HTTPError as exc:
-        log.warning("Lecture de %s en erreur : %r", book_id, exc)
+    book: Book | None = stored[0] if stored else None
+    if book is None:
+        try:
+            if book_id.startswith("gb-"):
+                book = await google.get(client, book_id[3:], settings.google_books_api_key)
+            elif book_id.startswith("ol-"):
+                book = await openlibrary.get(client, book_id[3:], lang)
+        except httpx.HTTPError as exc:
+            log.warning("Lecture de %s en erreur : %r", book_id, exc)
 
     isbn = looks_like_isbn(book_id) or (book and (book.isbn_13 or book.isbn_10))
     errors: list[str] = []
@@ -139,9 +170,23 @@ async def get_book(
                 book.links["wikipedia"] = url
         except (httpx.HTTPError, SourcePaused) as exc:
             log.warning("Wikipédia en erreur : %r", exc)
-    if not errors:
-        cache.set(key, book)
-    return book
+
+    # fiche marquée « complète » seulement si toutes les sources ont répondu
+    saved = await db.run(db.save_books, [book], not errors)
+    return localize(saved[0])
+
+
+@app.get("/api/covers/{name}")
+async def cover(
+    request: Request, name: Annotated[str, PathParam(pattern=r"^[0-9a-f]{24}-[ls]\.webp$")],
+) -> Response:
+    """Jaquette compressée (WebP), récupérée et mise en cache à la première demande."""
+    h, size = name[:24], name[25]
+    path = await request.app.state.covers.get(request.app.state.http, h, size)
+    if path is None:
+        return Response(status_code=404, headers={"Cache-Control": "public, max-age=3600"})
+    return FileResponse(path, media_type="image/webp",
+                        headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 @app.get("/api/openlibrary/works/{work}/description", response_model=DescriptionResponse)

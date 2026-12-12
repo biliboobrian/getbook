@@ -8,6 +8,8 @@ __pycache__/
 .venv/
 .pytest_cache/
 backend/static/
+backend/data/
+data/
 # Divers
 .env
 .env.local

@@ -46,25 +46,6 @@ def https(url: str | None) -> str | None:
     return url
 
 
-class TTLCache:
-    def __init__(self, ttl: int, max_size: int = 500) -> None:
-        self.ttl = ttl
-        self.max_size = max_size
-        self.data: dict[Any, tuple[float, Any]] = {}
-
-    def get(self, key: Any) -> Any | None:
-        item = self.data.get(key)
-        if item and item[0] > time.monotonic():
-            return item[1]
-        self.data.pop(key, None)
-        return None
-
-    def set(self, key: Any, value: Any) -> None:
-        if len(self.data) >= self.max_size:
-            self.data.pop(next(iter(self.data)))
-        self.data[key] = (time.monotonic() + self.ttl, value)
-
-
 class SourcePaused(Exception):
     """Source mise en pause après des refus : on ne l'appelle pas pour l'instant."""
 

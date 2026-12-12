@@ -21,7 +21,7 @@ def _keys(b: Book) -> list[str]:
     return keys
 
 
-def _fill(target: Book, other: Book) -> None:
+def fill(target: Book, other: Book) -> None:
     """Complète les champs vides de target avec ceux de other."""
     for field in Book.model_fields:
         if field in ("id", "sources", "links"):
@@ -45,7 +45,7 @@ def merge(*lists: list[Book]) -> list[Book]:
         keys = _keys(book)
         existing = next((index[k] for k in keys if k in index), None)
         if existing:
-            _fill(existing, book)
+            fill(existing, book)
         else:
             existing = book.model_copy(deep=True)
             out.append(existing)

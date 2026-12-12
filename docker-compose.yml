@@ -7,5 +7,10 @@ services:
     environment:
       GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY:-}
       CONTACT: ${CONTACT:-}
+    volumes:
+      - getbook-data:/data   # cache serveur (SQLite + jaquettes), conservé entre redémarrages
     ports:
       - "${PORT:-8080}:8000"
+
+volumes:
+  getbook-data:

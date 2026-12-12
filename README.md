@@ -12,7 +12,20 @@ Sources, toutes via des API ouvertes, interrogées en parallèle :
 | **Open Library** | couverture internationale, jaquettes (aussi par ISBN pour toutes les fiches) |
 | **Wikipédia** | synopsis complémentaire sur la page d'un livre (si `CONTACT` est défini) |
 
-Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur, chaque fiche étant complétée par les autres sources, puis reclassés par ressemblance avec la recherche. Les serveurs sont ménagés (requêtes espacées, pause de 5 min après un refus, cache d'1 h) : la BnF bloque temporairement les clients trop insistants.
+Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur, chaque fiche étant complétée par les autres sources, puis reclassés par ressemblance avec la recherche. Les serveurs sont ménagés (requêtes espacées, pause de 5 min après un refus) : la BnF bloque temporairement les clients trop insistants.
+
+## Cache serveur
+
+Tout est mis en cache dans le volume `/data` :
+
+- **Base SQLite** (`/data/getbook.db`, mode WAL, index sur les ISBN) :
+  - toutes les fiches de livres vues, enrichies au fil des sources (aucun champ n'est perdu) ;
+  - les recherches : 24 h si toutes les sources ont répondu, 10 min sinon ;
+  - les pages livre complètes : 7 jours.
+  Si toutes les sources sont en panne, la dernière version connue est servie.
+- **Jaquettes** (`/data/covers/`) : téléchargées une seule fois à la première demande, compressées en **WebP** (600 px et vignette 220 px), servies par `/api/covers/…` avec un cache navigateur d'un an. Une jaquette inexistante n'est pas redemandée avant 7 jours.
+
+`GET /api/stats` donne le contenu du cache (livres, recherches, jaquettes, tailles).
 
 Une **seule image Docker** : l'API FastAPI sert à la fois `/api/*` et le front compilé à la racine.
 
@@ -42,8 +55,13 @@ services:
     environment:
       GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY}
       CONTACT: ${CONTACT}
+    volumes:
+      - getbook-data:/data
     ports:
       - "8080:8000"
+
+volumes:
+  getbook-data:
 ```
 
 La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derrière ton reverse proxy / domaine.
@@ -55,6 +73,8 @@ La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derri�
 | GET | `/api/books` | `q` (titre, auteur ou ISBN, requis), `lang` (`fr` par défaut, vide = toutes), `page`, `limit` (20) |
 | GET | `/api/books/{id}` | fiche complète d'un livre (`id` = ISBN, `gb-…` ou `ol-OL…W`) : toutes les sources interrogées par ISBN et fusionnées |
 | GET | `/api/openlibrary/works/{OLxxxW}/description` | synopsis Open Library d'une œuvre |
+| GET | `/api/covers/{hash}-{l\|s}.webp` | jaquette compressée (l = 600 px, s = vignette 220 px) |
+| GET | `/api/stats` | contenu du cache serveur |
 | GET | `/api/health` | — |
 
 Un ISBN-10 ou ISBN-13, avec ou sans tirets, déclenche une recherche exacte par ISBN.
@@ -68,7 +88,10 @@ Si une source tombe, l'autre répond quand même (`errors` dans la réponse).
 |---|---|---|
 | `GOOGLE_BOOKS_API_KEY` | — | Clé Google Books. **Fortement recommandée** : sans clé, le quota anonyme est partagé et souvent épuisé (erreurs 429), seule Open Library répond alors |
 | `CONTACT` | — | E-mail ou URL de contact transmis aux sources (User-Agent). Obligatoire pour activer Wikipédia |
-| `CACHE_TTL` | `3600` | Durée du cache des recherches (s) ; ménage les sources, la BnF bloquant temporairement les clients trop insistants |
+| `SEARCH_TTL` | `86400` | Validité d'une recherche en cache (s) |
+| `PARTIAL_SEARCH_TTL` | `600` | Idem quand une source était en panne (s) |
+| `BOOK_TTL` | `604800` | Validité d'une page livre complète (s) |
+| `DATA_DIR` | `/data` | Dossier du cache (base + jaquettes) |
 | `REQUEST_TIMEOUT` | `10` | Timeout des appels aux sources (s) |
 | `PORT` | `8080` | Port exposé (docker-compose) |
 
