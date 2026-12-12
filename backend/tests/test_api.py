@@ -79,8 +79,8 @@ def test_search_merges_sources(client):
     r = client().get("/api/books", params={"q": "camus"})
     assert r.status_code == 200
     books = r.json()["books"]
-    # entrelacé : 1er Google, 1er BnF, (1er OL fusionné avec Google), 2e OL
-    assert [b["title"] for b in books] == ["L'Étranger", "Les Evadées. partie 1", "La Peste"]
+    # fusion des sources puis reclassement : les livres de Camus d'abord
+    assert [b["title"] for b in books] == ["L'Étranger", "La Peste", "Les Evadées. partie 1"]
     b = books[0]
     assert b["sources"] == ["google_books", "openlibrary"]
     assert b["description"] == "Aujourd'hui, maman est morte."
@@ -125,3 +125,21 @@ def test_utils():
     assert looks_like_isbn("camus") is None
     assert isbn10_to_13("2070360024") == "9782070360024"
     assert clean_text("a<br>b &amp; c") == "a\nb & c"
+
+
+def test_fuzzy_helpers():
+    from app.fuzzy import rerank, score
+    from app.models import Book
+    from app.sources.bnf import tolerant_cql
+
+    levy = Book(id="1", title="Les Evadées. partie 1", authors=["Marc Lévy"], published_date="2026")
+    other = Book(id="2", title="S'évader en Europe", authors=["Victoria X"])
+    fritz = Book(id="3", title="Les évadées", authors=["Alexandra Fritz"], published_date="2020")
+    envolee = Book(id="4", title="Envolée évadée", authors=["Limousheels"], published_date="2026")
+    levadee = Book(id="5", title="L'évadée : suivi de Lettres", authors=["Annie de Pène"], published_date="2026")
+    # singulier / pluriel, accents, casse, faute de frappe, titre + auteur mélangés
+    for q in ["Les évadée", "les evadees", "LES ÉVADÉES", "les évadéés", "les evadess", "évadées levy"]:
+        assert score(levy, q) >= 0.9, q
+    # titre principal exact d'abord, puis le plus récent
+    assert rerank([other, levadee, envolee, fritz, levy], "les évadée") == [levy, fritz, levadee, envolee, other]
+    assert tolerant_cql("Les évadées") == '(bib.title all "evadee*" or bib.author all "evadee*")'

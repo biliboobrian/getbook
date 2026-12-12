@@ -10,6 +10,7 @@ from fastapi import Path as PathParam
 from fastapi.staticfiles import StaticFiles
 
 from .config import get_settings
+from .fuzzy import rerank
 from .merge import merge
 from .models import DescriptionResponse, SearchResponse
 from .sources import bnf, google, openlibrary
@@ -72,7 +73,10 @@ async def search_books(
     if not lists:
         raise HTTPException(status_code=502, detail="Aucune source disponible")
 
-    response = SearchResponse(query=q, books=merge(*lists), errors=errors)
+    books = merge(*lists)
+    if not isbn:
+        books = rerank(books, q)
+    response = SearchResponse(query=q, books=books, errors=errors)
     if not errors:
         cache.set(key, response)
     return response

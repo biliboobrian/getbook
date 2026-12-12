@@ -1,10 +1,12 @@
 """Catalogue général de la BnF (API SRU, Dublin Core) : dépôt légal, très complet
 pour les livres publiés en France, y compris les nouveautés."""
+import asyncio
 import re
 import xml.etree.ElementTree as ET
 
 import httpx
 
+from ..fuzzy import prefix, significant
 from ..models import Book
 from ..utils import normalize_isbn
 
@@ -72,17 +74,7 @@ def parse_record(rec: ET.Element) -> Book | None:
     )
 
 
-async def search(
-    client: httpx.AsyncClient, q: str, isbn: str | None, lang: str | None,
-    page: int, limit: int,
-) -> list[Book]:
-    if isbn:
-        cql = f'bib.isbn all "{isbn}"'
-    else:
-        t = _cql_escape(q)
-        cql = f'(bib.title all "{t}" or bib.author all "{t}") and bib.doctype any "a"'
-        if lang in LANGS:
-            cql += f' and bib.language any "{LANGS[lang]}"'
+async def _query(client: httpx.AsyncClient, cql: str, page: int, limit: int) -> list[Book]:
     params = {
         "version": "1.2",
         "operation": "searchRetrieve",
@@ -95,3 +87,39 @@ async def search(
     resp.raise_for_status()
     root = ET.fromstring(resp.content)
     return [b for r in root.iter(SRW + "recordData") if (b := parse_record(r))]
+
+
+def tolerant_cql(q: str) -> str | None:
+    """Chaque mot significatif, tronqué (évadée* trouve « évadées »), doit apparaître
+    dans le titre ou l'auteur : tolère pluriel/singulier et mélange titre + auteur."""
+    ws = [prefix(w) for w in significant(q)]
+    if not ws:
+        return None
+    return " and ".join(
+        f'(bib.title all "{w}*" or bib.author all "{w}*")' if len(w) >= 3
+        else f'(bib.title all "{w}" or bib.author all "{w}")'
+        for w in ws[:8]
+    )
+
+
+async def search(
+    client: httpx.AsyncClient, q: str, isbn: str | None, lang: str | None,
+    page: int, limit: int,
+) -> list[Book]:
+    if isbn:
+        return await _query(client, f'bib.isbn all "{isbn}"', page, limit)
+
+    t = _cql_escape(q)
+    suffix = ' and bib.doctype any "a"'
+    if lang in LANGS:
+        suffix += f' and bib.language any "{LANGS[lang]}"'
+    queries = [f'(bib.title all "{t}" or bib.author all "{t}")' + suffix]  # stricte
+    if tol := tolerant_cql(t):
+        queries.append(f"({tol})" + suffix)  # tolérante
+    results = await asyncio.gather(*(_query(client, cql, page, limit) for cql in queries),
+                                   return_exceptions=True)
+    ok = [r for r in results if not isinstance(r, BaseException)]
+    if not ok:
+        raise results[0]
+    seen: set[str] = set()
+    return [b for books in ok for b in books if not (b.id in seen or seen.add(b.id))]
