@@ -41,6 +41,21 @@ BNF_XML = """<?xml version="1.0" encoding="UTF-8"?>
 </srw:recordData></srw:record></srw:records>
 </srw:searchRetrieveResponse>"""
 
+SWISS_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<searchRetrieveResponse xmlns="http://www.loc.gov/zing/srw/"><records><record><recordData>
+<record xmlns="http://www.loc.gov/MARC21/slim">
+  <controlfield tag="001">991173096093705501</controlfield>
+  <controlfield tag="008">260909s2026    fr ||||| |||| 000 0 fre d</controlfield>
+  <datafield ind1=" " ind2=" " tag="020"><subfield code="a">9782221243626</subfield><subfield code="q">partie 1</subfield></datafield>
+  <datafield ind1="1" ind2=" " tag="100"><subfield code="a">Lévy, Marc</subfield><subfield code="4">aut</subfield></datafield>
+  <datafield ind1="1" ind2="0" tag="245"><subfield code="a">&lt;&lt;Les&gt;&gt; évadées</subfield><subfield code="b">roman</subfield><subfield code="c">Marc Levy</subfield></datafield>
+  <datafield ind1=" " ind2="1" tag="264"><subfield code="a">Paris</subfield><subfield code="b">Robert Laffont</subfield><subfield code="b">Versilio</subfield><subfield code="c">[2026]</subfield></datafield>
+  <datafield ind1=" " ind2=" " tag="300"><subfield code="a">387 pages</subfield></datafield>
+  <datafield ind1=" " ind2=" " tag="520"><subfield code="a">Un roman sur la liberté.</subfield></datafield>
+  <datafield ind1="1" ind2=" " tag="700"><subfield code="a">Dupont, Jean</subfield><subfield code="4">trl</subfield></datafield>
+</record>
+</recordData></record></records></searchRetrieveResponse>"""
+
 SUDOC_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <srw:searchRetrieveResponse xmlns:srw="http://www.loc.gov/zing/srw/">
 <srw:records><srw:record><srw:recordData>
@@ -69,12 +84,14 @@ OPENLIB = {
 }
 
 
-def handler_factory(google_status=200, ol_status=200, bnf_status=200, sudoc_status=200):
+def handler_factory(google_status=200, ol_status=200, bnf_status=200, sudoc_status=200, swiss_status=200):
     def handler(req: httpx.Request) -> httpx.Response:
         if req.url.host == "www.googleapis.com":
             return httpx.Response(google_status, json=GOOGLE)
         if req.url.host == "catalogue.bnf.fr":
             return httpx.Response(bnf_status, content=BNF_XML.encode())
+        if req.url.host == "swisscovery.slsp.ch":
+            return httpx.Response(swiss_status, content=b'<searchRetrieveResponse xmlns="http://www.loc.gov/zing/srw/"/>')
         if req.url.host == "www.sudoc.abes.fr":
             return httpx.Response(sudoc_status, content=SUDOC_XML.encode())
         if req.url.path == "/search.json":
@@ -87,8 +104,11 @@ def handler_factory(google_status=200, ol_status=200, bnf_status=200, sudoc_stat
 
 @pytest.fixture(autouse=True)
 def reset_throttles():
-    from app.sources import bnf, sudoc, wikipedia
-    for t in (bnf.throttle, sudoc.throttle, wikipedia.throttle):
+    from app import covers
+    from app.sources import bnf, sudoc, swisscovery, wikipedia
+    covers._throttles.clear()
+    covers._throttles["catalogue.bnf.fr"] = bnf.throttle
+    for t in (bnf.throttle, sudoc.throttle, swisscovery.throttle, wikipedia.throttle):
         t.reset()
         t.min_interval = 0
     yield
@@ -142,7 +162,7 @@ def test_search_partial_failure(client):
 
 
 def test_search_all_sources_down(client):
-    r = client(google_status=500, ol_status=500, bnf_status=500, sudoc_status=500).get("/api/books", params={"q": "camus"})
+    r = client(google_status=500, ol_status=500, bnf_status=500, sudoc_status=500, swiss_status=500).get("/api/books", params={"q": "camus"})
     assert r.status_code == 502
 
 
@@ -276,12 +296,19 @@ def test_sudoc_parsing():
     assert build_query("x", "9782221243626") == "isb=9782221243626"
 
 
-def test_isbn_cover_fallback():
-    from app.merge import add_isbn_covers
+def test_cover_candidates_order():
+    from app.db import cover_urls
     from app.models import Book
 
-    b = add_isbn_covers([Book(id="x", title="t", isbn_13="9782221243626")])[0]
-    assert b.cover_url == "https://covers.openlibrary.org/b/isbn/9782221243626-L.jpg?default=false"
+    b = Book(id="x", title="t", isbn_13="9782221243626",
+             cover_url="https://catalogue.bnf.fr/couverture?x", thumbnail_url="https://x/thumb.jpg")
+    assert cover_urls(b) == [
+        "https://catalogue.bnf.fr/couverture?x",
+        "https://covers.openlibrary.org/b/isbn/9782221243626-L.jpg?default=false",
+        "https://x/thumb.jpg",
+        "https://books.google.com/books/content?vid=ISBN9782221243626&printsec=frontcover&img=1&zoom=1",
+    ]
+    assert cover_urls(Book(id="y", title="t", isbn_13="9790000000001")) == []  # ISMN ignoré
 
 
 def test_wikipedia_summary():
@@ -338,7 +365,7 @@ def test_stale_cache_used_when_all_sources_down(client):
     c.get("/api/books", params={"q": "camus"})
     app.state.db.conn.execute("UPDATE searches SET expires_at = ?", (_time.time() - 1,))
     app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(
-        handler_factory(google_status=500, ol_status=500, bnf_status=500, sudoc_status=500)))
+        handler_factory(google_status=500, ol_status=500, bnf_status=500, sudoc_status=500, swiss_status=500)))
     r = c.get("/api/books", params={"q": "camus"})
     assert r.status_code == 200
     assert "résultats en cache" in r.json()["errors"]
@@ -430,3 +457,74 @@ def test_stats(client):
     c.get("/api/books", params={"q": "camus"})
     s = c.get("/api/stats").json()
     assert s["books"] >= 2 and s["searches"] == 1
+
+
+
+def test_swisscovery_parsing():
+    import xml.etree.ElementTree as ET
+    from app.sources.swisscovery import MARC, build_query, parse_record
+
+    rec = next(ET.fromstring(SWISS_XML.encode()).iter(MARC + "record"))
+    b = parse_record(rec)
+    assert b.title == "Les évadées" and b.subtitle == "roman"
+    assert b.authors == ["Marc Lévy"]  # traducteur (trl) ignoré
+    assert b.publisher == "Robert Laffont / Versilio"
+    assert b.published_date == "2026" and b.page_count == 387 and b.language == "fr"
+    assert b.isbn_13 == "9782221243626" and b.description == "Un roman sur la liberté."
+    assert build_query("Les évadées levy", None) == 'alma.all_for_ui all "evadee* levy*"'
+
+
+def test_google_placeholder_skipped_for_next_candidate(client):
+    import hashlib
+    from app import covers
+    placeholder = b"placeholder-bytes"
+    covers.PLACEHOLDERS.add(hashlib.md5(placeholder).hexdigest())
+    png = _png(300, 450)
+    hosts = []
+
+    def handler(req):
+        if req.url.host == "books.google.com" and "zoom=1" in str(req.url) and "vid=ISBN" in str(req.url):
+            hosts.append("google-isbn")
+            return httpx.Response(200, content=placeholder, headers={"content-type": "image/png"})
+        if req.url.host == "books.google.com":  # jaquette de la source (API) : 404
+            return httpx.Response(404)
+        if req.url.host == "covers.openlibrary.org":
+            hosts.append("openlibrary")
+            return httpx.Response(200, content=png, headers={"content-type": "image/jpeg"})
+        return handler_factory()(req)
+
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    peste = next(b for b in c.get("/api/books", params={"q": "camus"}).json()["books"]
+                 if b["title"] == "L'Étranger")
+    r = c.get(peste["cover_url"])
+    assert r.status_code == 200 and r.headers["content-type"] == "image/webp"
+    assert "openlibrary" in hosts  # image par défaut Google rejetée, candidate suivante
+
+
+def test_cached_search_covers_still_served_after_provider_change(client):
+    png = _png()
+
+    def handler(req):
+        if req.url.host == "books.google.com":
+            return httpx.Response(200, content=png, headers={"content-type": "image/png"})
+        return handler_factory()(req)
+
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    c.get("/api/books", params={"q": "camus"})
+    app.state.db.conn.execute("DELETE FROM covers")  # ex. jaquettes enregistrées avec d'anciennes règles
+    url = c.get("/api/books", params={"q": "camus"}).json()["books"][0]["cover_url"]  # depuis le cache
+    assert c.get(url).status_code == 200
+
+
+
+def test_flat_generic_image_rejected():
+    from app.covers import compress
+    assert compress(_png(400, 600, (150, 155, 160))) is None  # gris uniforme : visuel générique
+    import io
+    from PIL import Image, ImageDraw
+    im = Image.new("RGB", (400, 600), (240, 235, 225))
+    ImageDraw.Draw(im).rectangle((50, 200, 350, 500), fill=(180, 20, 20))  # vraie couverture
+    buf = io.BytesIO(); im.save(buf, "PNG")
+    assert compress(buf.getvalue()) is not None

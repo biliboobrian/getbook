@@ -9,7 +9,8 @@ Sources, toutes via des API ouvertes, interrogées en parallèle :
 | **Google Books** | large couverture, synopsis, jaquettes (clé API recommandée) |
 | **BnF** (catalogue général) | dépôt légal : tous les livres publiés en France, nouveautés comprises ; jaquettes |
 | **Sudoc** (ABES) | catalogue des bibliothèques universitaires ; souvent un résumé |
-| **Open Library** | couverture internationale, jaquettes (aussi par ISBN pour toutes les fiches) |
+| **swisscovery** (SLSP) | réseau des bibliothèques suisses, dont la Suisse romande |
+| **Open Library** | couverture internationale, jaquettes |
 | **Wikipédia** | synopsis complémentaire sur la page d'un livre (si `CONTACT` est défini) |
 
 Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur, chaque fiche étant complétée par les autres sources, puis reclassés par ressemblance avec la recherche. Les serveurs sont ménagés (requêtes espacées, pause de 5 min après un refus) : la BnF bloque temporairement les clients trop insistants.
@@ -23,7 +24,7 @@ Tout est mis en cache dans le volume `/data` :
   - les recherches : 24 h si toutes les sources ont répondu, 10 min sinon ;
   - les pages livre complètes : 7 jours.
   Si toutes les sources sont en panne, la dernière version connue est servie.
-- **Jaquettes** (`/data/covers/`) : téléchargées une seule fois à la première demande, compressées en **WebP** (600 px et vignette 220 px), servies par `/api/covers/…` avec un cache navigateur d'un an. Une jaquette inexistante n'est pas redemandée avant 7 jours.
+- **Jaquettes** (`/data/covers/`) : plusieurs fournisseurs essayés dans l'ordre jusqu'à obtenir une vraie image — grande image de la source (BnF, Google Books…), **Google Books HD par ISBN** (sans clé), **Open Library par ISBN**, puis vignette de la source ; les images « pas de couverture » sont reconnues et écartées. Téléchargées une seule fois à la première demande, compressées en **WebP** (600 px et vignette 220 px), servies par `/api/covers/…` avec un cache navigateur d'un an. Une jaquette inexistante n'est pas redemandée avant 7 jours.
 
 `GET /api/stats` donne le contenu du cache (livres, recherches, jaquettes, tailles).
 

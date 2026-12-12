@@ -1,6 +1,7 @@
 """Jaquettes : téléchargées une fois à la première demande, compressées en WebP
 (grande + vignette), stockées sur disque et servies avec un cache navigateur long."""
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -10,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageStat
 
 from .db import Database, cover_hash, cover_urls
 from .models import Book
@@ -23,6 +24,14 @@ log = logging.getLogger("getbook.covers")
 SIZES = {"l": (600, 900, 80), "s": (220, 330, 72)}
 MAX_DOWNLOAD = 15 * 1024 * 1024
 MIN_SIDE = 60  # plus petit : image « pas de couverture » des sources
+# Images génériques de Google Books (« image not available », livre gris), par zoom (md5)
+PLACEHOLDERS = {
+    "e89e0e364e83c0ecfba5da41007c9a2c", "a64fa89d7ebc97075c1d363fc5fea71f",
+    "d7c21c65fc861fc5128753e9e091b23c", "1fe98bd081e1f98c8193d52c74cf2ad2",
+}
+# Image uniforme (peu de couleur ET peu de contraste) : visuel générique, pas une jaquette
+FLAT_SATURATION = 35
+FLAT_CONTRAST = 25
 RETRY_MISSING = 7 * 24 * 3600  # jaquette inexistante : on ne redemande pas avant 7 jours
 RETRY_ERROR = 15 * 60  # source en panne : nouvel essai dans 15 min
 
@@ -47,6 +56,14 @@ def localize(book: Book) -> Book:
                                    "thumbnail_url": f"/api/covers/{h}-s.webp"})
 
 
+def is_flat(im: Image.Image) -> bool:
+    small = im.copy()
+    small.thumbnail((100, 150))
+    saturation = ImageStat.Stat(small.convert("HSV")).mean[1]
+    contrast = sum(ImageStat.Stat(small).stddev) / 3
+    return saturation < FLAT_SATURATION and contrast < FLAT_CONTRAST
+
+
 def compress(data: bytes) -> dict[str, bytes] | None:
     """Image source → WebP par taille ; None si ce n'est pas une vraie jaquette."""
     with Image.open(io.BytesIO(data)) as im:
@@ -61,6 +78,8 @@ def compress(data: bytes) -> dict[str, bytes] | None:
             im = bg
         else:
             im = im.convert("RGB")
+        if is_flat(im):
+            return None
         out = {}
         for key, (w, h, quality) in SIZES.items():
             variant = im.copy()
@@ -110,7 +129,7 @@ class CoverStore:
                 continue
             if resp.status_code != 200 or not resp.headers.get("content-type", "").startswith("image/"):
                 continue  # BnF : 500 = pas de jaquette ; OL : 404
-            if len(resp.content) > MAX_DOWNLOAD:
+            if len(resp.content) > MAX_DOWNLOAD or hashlib.md5(resp.content).hexdigest() in PLACEHOLDERS:
                 continue
             try:
                 variants = await asyncio.to_thread(compress, resp.content)

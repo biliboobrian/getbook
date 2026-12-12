@@ -17,7 +17,8 @@ const installBtn = $<HTMLButtonElement>('#install-btn')
 const offline = $<HTMLParagraphElement>('#offline')
 
 const SOURCE_NAMES: Record<string, string> = {
-  google_books: 'Google Books', bnf: 'BnF', sudoc: 'Sudoc', openlibrary: 'Open Library', wikipedia: 'Wikipédia',
+  google_books: 'Google Books', bnf: 'BnF', sudoc: 'Sudoc', swisscovery: 'swisscovery',
+  openlibrary: 'Open Library', wikipedia: 'Wikipédia',
 }
 const LANG_NAMES: Record<string, string> = { fr: 'Français', en: 'Anglais', de: 'Allemand', es: 'Espagnol', it: 'Italien', pt: 'Portugais' }
 

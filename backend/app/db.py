@@ -51,10 +51,25 @@ CREATE TABLE IF NOT EXISTS covers (
 """
 
 
+# zoom=1 : seul niveau fiable (les zooms supérieurs renvoient surtout une image générique)
+GOOGLE_COVER = "https://books.google.com/books/content?vid=ISBN{isbn}&printsec=frontcover&img=1&zoom=1"
+OL_COVER = "https://covers.openlibrary.org/b/isbn/{isbn}-L.jpg?default=false"
+
+
 def cover_urls(book: Book) -> list[str]:
-    """URLs d'origine de la jaquette, de la plus grande à la plus petite."""
-    urls = [u for u in (book.cover_url, book.thumbnail_url) if u and u.startswith("http")]
-    return list(dict.fromkeys(urls))
+    """Jaquettes candidates, par ordre de préférence (la 1re qui fournit une vraie image
+    l'emporte) : grande image de la source, Open Library par ISBN (grande), vignette de
+    la source, puis Google Books par ISBN (128 px, mais couvre beaucoup de livres)."""
+    isbn = book.isbn_13 or book.isbn_10
+    if isbn and isbn.startswith("9790"):  # ISMN (partitions) : pas un livre
+        isbn = None
+    urls = [
+        book.cover_url,
+        OL_COVER.format(isbn=isbn) if isbn else None,
+        book.thumbnail_url,
+        GOOGLE_COVER.format(isbn=isbn) if isbn else None,
+    ]
+    return list(dict.fromkeys(u for u in urls if u and u.startswith("http")))
 
 
 def cover_hash(urls: list[str]) -> str:
@@ -122,12 +137,21 @@ class Database:
                 "INSERT INTO books (id, isbn13, isbn10, data, updated_at, detail_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (book.id, book.isbn_13, book.isbn_10, book.model_dump_json(), now, now if detail else None),
             )
-        if urls := cover_urls(merged):
+        self._register_cover(merged, now)
+        return merged
+
+    def _register_cover(self, book: Book, now: float) -> None:
+        if urls := cover_urls(book):
             self.conn.execute(
                 "INSERT OR IGNORE INTO covers (hash, urls, updated_at) VALUES (?, ?, ?)",
                 (cover_hash(urls), json.dumps(urls), now),
             )
-        return merged
+
+    def register_covers(self, books: list[Book]) -> None:
+        """Garantit que chaque jaquette annoncée est connue (ex. fiches servies depuis
+        le cache après un changement des fournisseurs de jaquettes)."""
+        now = time.time()
+        self._tx(lambda: [self._register_cover(b, now) for b in books])
 
     def save_books(self, books: list[Book], detail: bool = False) -> list[Book]:
         """Enregistre/enrichit les fiches ; renvoie les fiches fusionnées, sans doublons."""

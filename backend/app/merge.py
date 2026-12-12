@@ -53,16 +53,3 @@ def merge(*lists: list[Book]) -> list[Book]:
             index.setdefault(k, existing)
     return out
 
-
-OL_COVER = "https://covers.openlibrary.org/b/isbn/{isbn}-{size}.jpg?default=false"
-
-
-def add_isbn_covers(books: list[Book]) -> list[Book]:
-    """Jaquette Open Library par ISBN pour les livres qui n'en ont pas
-    (404 si elle n'existe pas : le front affiche alors un visuel par défaut)."""
-    for b in books:
-        isbn = b.isbn_13 or b.isbn_10
-        if isbn and not b.cover_url:
-            b.cover_url = OL_COVER.format(isbn=isbn, size="L")
-            b.thumbnail_url = b.thumbnail_url or OL_COVER.format(isbn=isbn, size="M")
-    return books

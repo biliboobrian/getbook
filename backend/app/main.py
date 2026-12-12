@@ -16,9 +16,9 @@ from .config import get_settings
 from .covers import CoverStore, localize
 from .db import Database
 from .fuzzy import fold, rerank
-from .merge import add_isbn_covers, merge
+from .merge import merge
 from .models import Book, DescriptionResponse, SearchResponse
-from .sources import bnf, google, openlibrary, sudoc, wikipedia
+from .sources import bnf, google, openlibrary, sudoc, swisscovery, wikipedia
 from .utils import SourcePaused, looks_like_isbn
 
 log = logging.getLogger("getbook")
@@ -60,11 +60,12 @@ async def query_sources(
     client: httpx.AsyncClient, q: str, isbn: str | None, lang: str | None, page: int, limit: int,
 ) -> tuple[list[list[Book]], list[str]]:
     """Interroge les sources en parallèle ; une source en panne n'empêche pas les autres."""
-    names = ["Google Books", "BnF", "Sudoc", "Open Library"]
+    names = ["Google Books", "BnF", "Sudoc", "swisscovery", "Open Library"]
     results = await asyncio.gather(
         google.search(client, q, isbn, lang, page, limit, settings.google_books_api_key),
         bnf.search(client, q, isbn, lang, page, limit),
         sudoc.search(client, q, isbn, page, limit),
+        swisscovery.search(client, q, isbn, page, limit),
         openlibrary.search(client, q, isbn, lang, page, limit),
         return_exceptions=True,
     )
@@ -78,6 +79,12 @@ async def query_sources(
         else:
             lists.append(res)
     return lists, errors
+
+
+async def respond(db: Database, books: list[Book]) -> list[Book]:
+    """Fiches prêtes à renvoyer : jaquettes enregistrées puis pointant vers le cache local."""
+    await db.run(db.register_covers, books)
+    return [localize(b) for b in books]
 
 
 def search_key(q: str, lang: str | None, page: int, limit: int) -> str:
@@ -102,23 +109,23 @@ async def search_books(
     cached = await db.run(db.get_search, key)
     if cached and cached[2]:
         books, errors, _ = cached
-        return SearchResponse(query=q, books=[localize(b) for b in books], errors=errors)
+        return SearchResponse(query=q, books=await respond(db, books), errors=errors)
 
     isbn = looks_like_isbn(q)
     lists, errors = await query_sources(request.app.state.http, q, isbn, lang, page, limit)
     if not lists:
         if cached:  # cache périmé, mais mieux que rien
-            return SearchResponse(query=q, books=[localize(b) for b in cached[0]],
+            return SearchResponse(query=q, books=await respond(db, cached[0]),
                                   errors=errors + ["résultats en cache"])
         raise HTTPException(status_code=502, detail="Aucune source disponible")
 
-    books = add_isbn_covers(merge(*lists))
+    books = merge(*lists)
     if not isbn:
         books = rerank(books, q)
     books = await db.run(db.save_books, books)
     ttl = settings.search_ttl if not errors else settings.partial_search_ttl
     await db.run(db.save_search, key, books, errors, ttl)
-    return SearchResponse(query=q, books=[localize(b) for b in books], errors=errors)
+    return SearchResponse(query=q, books=await respond(db, books), errors=errors)
 
 
 @app.get("/api/books/{book_id}", response_model=Book)
@@ -134,7 +141,7 @@ async def get_book(
     lang = lang or None
     stored = await db.run(db.get_book, book_id)
     if stored and stored[1] and time.time() - stored[1] < settings.book_ttl:
-        return localize(stored[0])
+        return (await respond(db, [stored[0]]))[0]
 
     client: httpx.AsyncClient = request.app.state.http
     book: Book | None = stored[0] if stored else None
@@ -153,7 +160,6 @@ async def get_book(
         lists, errors = await query_sources(client, isbn, isbn, lang, 1, 5)
         merged = merge([book] if book else [], *lists)
         book = merged[0] if merged else book
-        add_isbn_covers([book] if book else [])
     if book is None:
         raise HTTPException(status_code=404, detail="Livre introuvable")
 
@@ -173,7 +179,7 @@ async def get_book(
 
     # fiche marquée « complète » seulement si toutes les sources ont répondu
     saved = await db.run(db.save_books, [book], not errors)
-    return localize(saved[0])
+    return (await respond(db, saved))[0]
 
 
 @app.get("/api/covers/{name}")
