@@ -19,6 +19,18 @@ Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur,
 
 Sur la page d'un livre, les boutons **Ebook** et **Audiobook** lancent une recherche web via une instance **SearXNG** privée (service `searxng` du `docker-compose.yml`, non exposé) : titre + auteur + « ebook epub » ou « livre audio ». Les liens trouvés (librairies, plateformes de livres audio, bibliothèques…) s'affichent sous la fiche et sont mis en cache 3 jours.
 
+## Administration (`/admin/`)
+
+L'administration (protégée par `ADMIN_PASSWORD`) gère les **types de recherche web** : chaque type actif devient un bouton de la page livre. Pour chaque type :
+
+- **plusieurs requêtes**, une par ligne : mots-clés libres + variables du livre (`{title}`, `{full_title}`, `{author}`, `{authors}`, `{isbn}`, `{publisher}`, `{year}`) ;
+- **exécution** : toutes les requêtes en parallèle (résultats fusionnés, dédoublonnés) ou l'une après l'autre jusqu'à obtenir des résultats ;
+- langue, catégories et moteurs SearXNG, nombre maximal de résultats ;
+- **sites mis en avant** (affichés en premier) et **sites exclus** ;
+- bouton **Tester** : exécute le type (même non enregistré) sur un livre et montre chaque requête envoyée et les liens retenus.
+
+Les types Ebook et Audiobook sont créés par défaut. Modifier un type invalide son cache. Sans `ADMIN_PASSWORD`, l'administration est désactivée.
+
 Les moteurs de bibliothèques pirates de SearXNG sont désactivés (`searxng/settings.yml`) et les sites de téléchargement illégal connus sont écartés des résultats.
 
 ## Cache serveur
@@ -63,6 +75,7 @@ services:
     environment:
       GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY}
       CONTACT: ${CONTACT}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       SEARXNG_URL: http://searxng:8080
     volumes:
       - getbook-data:/data
@@ -91,7 +104,10 @@ La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derri�
 | GET | `/api/books` | `q` (titre, auteur ou ISBN, requis), `lang` (`fr` par défaut, vide = toutes), `page`, `limit` (20) |
 | GET | `/api/books/{id}` | fiche complète d'un livre (`id` = ISBN, `gb-…` ou `ol-OL…W`) : toutes les sources interrogées par ISBN et fusionnées |
 | GET | `/api/openlibrary/works/{OLxxxW}/description` | synopsis Open Library d'une œuvre |
-| GET | `/api/books/{id}/links/{ebook\|audiobook}` | liens web vers la version ebook / livre audio (SearXNG) |
+| GET | `/api/link-kinds` | types de recherche web actifs (boutons de la page livre) |
+| GET | `/api/books/{id}/links/{type}` | liens web du type (`ebook`, `audiobook`…) via SearXNG |
+| GET/PUT/DELETE | `/api/admin/profiles[/{type}]` | gestion des types (en-tête `Authorization: Bearer <ADMIN_PASSWORD>`) |
+| POST | `/api/admin/test` | essai d'un type sur un livre : `{book_id, lang, profile}` |
 | GET | `/api/covers/{hash}-{l\|s}.webp` | jaquette compressée (l = 600 px, s = vignette 220 px) |
 | GET | `/api/stats` | contenu du cache serveur |
 | GET | `/api/health` | — |
@@ -109,6 +125,7 @@ Si une source tombe, l'autre répond quand même (`errors` dans la réponse).
 | `SEARXNG_SECRET` | — | Clé secrète de l'instance SearXNG (obligatoire avec le `docker-compose.yml`) |
 | `SEARXNG_URL` | — | URL de SearXNG (fixée à `http://searxng:8080` par le compose) ; sans elle, les boutons Ebook / Audiobook sont désactivés |
 | `CONTACT` | — | E-mail ou URL de contact transmis aux sources (User-Agent). Obligatoire pour activer Wikipédia |
+| `ADMIN_PASSWORD` | — | Mot de passe de l'administration `/admin/` (vide = désactivée). Choisir un mot de passe long, et servir le site en HTTPS |
 | `SEARCH_TTL` | `86400` | Validité d'une recherche en cache (s) |
 | `PARTIAL_SEARCH_TTL` | `600` | Idem quand une source était en panne (s) |
 | `BOOK_TTL` | `604800` | Validité d'une page livre complète (s) |

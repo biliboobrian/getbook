@@ -81,22 +81,56 @@ export function recallBook(key: string): Book | undefined {
   return readStore()[key]
 }
 
-// --- Liens web ebook / livre audio (SearXNG) ---
-export type LinkKind = 'ebook' | 'audiobook'
+// --- Liens web (ebook, livre audio…) via SearXNG, types configurés dans /admin ---
+export interface LinkKind {
+  key: string
+  label: string
+  icon: string
+}
 
 export interface WebLink {
   title: string
   url: string
   content: string | null
   domain: string
+  query: number
+  preferred: boolean
+}
+
+export interface QueryRun {
+  query: string
+  count: number | null
+  error: string | null
 }
 
 export interface WebLinks {
-  kind: LinkKind
-  query: string
+  kind: string
+  label: string
+  queries: QueryRun[]
   results: WebLink[]
 }
 
-export function getLinks(id: string, kind: LinkKind, lang: string): Promise<WebLinks> {
-  return get(`/api/books/${encodeURIComponent(id)}/links/${kind}?${new URLSearchParams({ lang })}`)
+const KINDS_STORE = 'getbook:link-kinds'
+
+/** Boutons de recherche web : dernière liste connue tout de suite, puis mise à jour. */
+export function cachedLinkKinds(): LinkKind[] {
+  try {
+    return JSON.parse(localStorage.getItem(KINDS_STORE) ?? '[]')
+  } catch {
+    return []
+  }
+}
+
+export async function fetchLinkKinds(): Promise<LinkKind[]> {
+  const kinds = await get<LinkKind[]>('/api/link-kinds')
+  try {
+    localStorage.setItem(KINDS_STORE, JSON.stringify(kinds))
+  } catch {
+    /* sans conséquence */
+  }
+  return kinds
+}
+
+export function getLinks(id: string, kind: string, lang: string): Promise<WebLinks> {
+  return get(`/api/books/${encodeURIComponent(id)}/links/${encodeURIComponent(kind)}?${new URLSearchParams({ lang })}`)
 }

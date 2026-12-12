@@ -16,6 +16,7 @@ from typing import Any, TypeVar
 
 from .merge import fill
 from .models import Book
+from .profiles import DEFAULT_PROFILES, LinkProfile
 
 T = TypeVar("T")
 
@@ -44,6 +45,12 @@ CREATE TABLE IF NOT EXISTS web_links (
     key        TEXT PRIMARY KEY,       -- livre + type (ebook / audiobook) + langue
     data       TEXT NOT NULL,          -- résultats SearXNG (JSON)
     expires_at REAL NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS link_profiles (
+    key        TEXT PRIMARY KEY,       -- type de recherche web (ebook, audiobook…)
+    data       TEXT NOT NULL,          -- réglages (JSON)
+    updated_at REAL NOT NULL
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS covers (
@@ -95,6 +102,7 @@ class Database:
         ):
             self.conn.execute(f"PRAGMA {pragma}")
         self.conn.executescript(SCHEMA)
+        self.seed_profiles()
 
     # --- exécution hors de la boucle asyncio, sérialisée ---
     async def run(self, fn: Callable[..., T], *args: Any) -> T:
@@ -213,6 +221,29 @@ class Database:
         self.conn.execute("INSERT OR REPLACE INTO web_links (key, data, expires_at) VALUES (?, ?, ?)",
                           (key, data, time.time() + ttl))
 
+    # --- types de recherche web (administration) ---
+    def seed_profiles(self) -> None:
+        """Ebook et Audiobook par défaut, au premier démarrage uniquement."""
+        if self.conn.execute("SELECT COUNT(*) FROM link_profiles").fetchone()[0] == 0:
+            for p in DEFAULT_PROFILES:
+                self.save_profile(p)
+
+    def list_profiles(self) -> list[LinkProfile]:
+        rows = self.conn.execute("SELECT data FROM link_profiles").fetchall()
+        profiles = [LinkProfile.model_validate_json(r["data"]) for r in rows]
+        return sorted(profiles, key=lambda p: (p.order, p.label.lower()))
+
+    def get_profile(self, key: str) -> LinkProfile | None:
+        row = self.conn.execute("SELECT data FROM link_profiles WHERE key = ?", (key,)).fetchone()
+        return LinkProfile.model_validate_json(row["data"]) if row else None
+
+    def save_profile(self, profile: LinkProfile) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO link_profiles (key, data, updated_at) VALUES (?, ?, ?)",
+                          (profile.key, profile.model_dump_json(), time.time()))
+
+    def delete_profile(self, key: str) -> bool:
+        return self.conn.execute("DELETE FROM link_profiles WHERE key = ?", (key,)).rowcount > 0
+
     # --- jaquettes ---
     def get_cover(self, h: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM covers WHERE hash = ?", (h,)).fetchone()
@@ -244,7 +275,9 @@ class Database:
 
     def clear(self) -> None:
         """Vide le cache (tests)."""
-        self.conn.executescript("DELETE FROM books; DELETE FROM searches; DELETE FROM covers; DELETE FROM web_links;")
+        self.conn.executescript("DELETE FROM books; DELETE FROM searches; DELETE FROM covers;"
+                                " DELETE FROM web_links; DELETE FROM link_profiles;")
+        self.seed_profiles()
 
     def close(self) -> None:
         self.conn.close()

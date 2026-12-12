@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex" />
+    <title>GetBook — Administration</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <a href="/" class="brand">GetBook <small>administration</small></a>
+      <button id="logout" class="ghost" hidden>Se déconnecter</button>
+    </header>
+
+    <main id="login-view" class="login" hidden>
+      <form id="login-form">
+        <h1>Administration</h1>
+        <label>Mot de passe
+          <input id="password" type="password" autocomplete="current-password" required />
+        </label>
+        <button type="submit">Se connecter</button>
+        <p id="login-error" class="error" role="alert"></p>
+      </form>
+    </main>
+
+    <main id="admin-view" class="admin" hidden>
+      <aside>
+        <h2>Types de recherche web</h2>
+        <p class="hint">Chaque type actif est un bouton de la page livre (recherche via SearXNG).</p>
+        <ul id="profile-list" class="profile-list"></ul>
+        <button id="new-profile" class="secondary">+ Nouveau type</button>
+      </aside>
+      <section id="editor" class="editor"></section>
+    </main>
+
+    <script type="module" src="/src/admin.ts"></script>
+  </body>
+</html>

@@ -9,6 +9,7 @@ services:
     environment:
       GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY:-}
       CONTACT: ${CONTACT:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       SEARXNG_URL: http://searxng:8080
     volumes:
       - getbook-data:/data   # cache serveur (SQLite + jaquettes), conservé entre redémarrages

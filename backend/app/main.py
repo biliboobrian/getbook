@@ -1,15 +1,17 @@
 import asyncio
 import logging
+import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import get_settings
@@ -18,6 +20,7 @@ from .db import Database
 from .fuzzy import fold, rerank
 from .merge import merge
 from .models import Book, DescriptionResponse, SearchResponse
+from .profiles import FIELDS, LinkKind, LinkProfile
 from .sources import bnf, google, openlibrary, searxng, sudoc, swisscovery, wikipedia
 from .utils import SourcePaused, looks_like_isbn
 
@@ -183,39 +186,127 @@ async def get_book(
     return (await respond(db, saved))[0]
 
 
+@app.get("/api/link-kinds", response_model=list[LinkKind])
+async def link_kinds(request: Request) -> list[LinkKind]:
+    """Boutons de recherche web à afficher sur la page livre (types actifs, dans l'ordre)."""
+    if not settings.searxng_url:
+        return []
+    db: Database = request.app.state.db
+    return [LinkKind(key=p.key, label=p.label, icon=p.icon)
+            for p in await db.run(db.list_profiles) if p.enabled]
+
+
+async def _book_for_links(request: Request, book_id: str, lang: str) -> Book:
+    db: Database = request.app.state.db
+    stored = await db.run(db.get_book, book_id)
+    return stored[0] if stored else await get_book(request, book_id, lang)
+
+
 @app.get("/api/books/{book_id}/links/{kind}", response_model=searxng.WebLinks)
 async def book_links(
     request: Request,
     book_id: Annotated[str, PathParam(max_length=80)],
-    kind: Annotated[str, PathParam(pattern=r"^(ebook|audiobook)$")],
+    kind: Annotated[str, PathParam(pattern=r"^[a-z0-9][a-z0-9-]{0,30}$")],
     lang: Annotated[str | None, Query(max_length=5)] = "fr",
 ) -> searxng.WebLinks:
-    """Liens web vers la version ebook ou livre audio du livre, via SearXNG (en cache)."""
+    """Liens web (ebook, livre audio…) selon le type de recherche configuré, via SearXNG.
+    En cache ; le cache est invalidé dès que le type est modifié dans l'administration."""
     if not settings.searxng_url:
         raise HTTPException(status_code=503, detail="SearXNG n'est pas configuré (SEARXNG_URL)")
     db: Database = request.app.state.db
+    profile = await db.run(db.get_profile, kind)
+    if not profile or not profile.enabled:
+        raise HTTPException(status_code=404, detail="Type de recherche inconnu")
     lang = lang or "fr"
-    stored = await db.run(db.get_book, book_id)
-    book = stored[0] if stored else await get_book(request, book_id, lang)
-    key = f"{book.id}|{kind}|{lang}"
+    book = await _book_for_links(request, book_id, lang)
+    key = f"{book.id}|{kind}|{lang}|{profile.version}"
     cached = await db.run(db.get_links, key)
     if cached and cached[1]:
         return searxng.WebLinks.model_validate_json(cached[0])
-
     try:
-        for query in searxng.build_queries(book, kind, lang):
-            results = await searxng.search(request.app.state.http, settings.searxng_url, query, lang)
-            if results:
-                break
+        links = await searxng.run_profile(request.app.state.http, settings.searxng_url, book, profile, lang)
     except httpx.HTTPError as exc:
         log.warning("SearXNG en erreur : %r", exc)
-        if cached:
-            return searxng.WebLinks.model_validate_json(cached[0])
         raise HTTPException(status_code=502, detail="SearXNG indisponible") from exc
-    links = searxng.WebLinks(kind=kind, query=query, results=results)
-    if results:
+    if links.results:
         await db.run(db.save_links, key, links.model_dump_json(), settings.web_links_ttl)
     return links
+
+
+# ---------- administration ----------
+
+async def require_admin(authorization: Annotated[str | None, Header()] = None) -> None:
+    """Mot de passe ADMIN_PASSWORD, envoyé en « Authorization: Bearer … »."""
+    if not settings.admin_password:
+        raise HTTPException(status_code=503, detail="Administration désactivée (définir ADMIN_PASSWORD)")
+    token = (authorization or "").removeprefix("Bearer ").strip()
+    if not secrets.compare_digest(token.encode(), settings.admin_password.encode()):
+        await asyncio.sleep(1)  # freine les essais de mot de passe
+        raise HTTPException(status_code=401, detail="Mot de passe incorrect")
+
+
+admin = APIRouter(prefix="/api/admin", dependencies=[Depends(require_admin)])
+
+
+class AdminInfo(BaseModel):
+    fields: dict[str, str]
+    searxng: bool
+
+
+class TestRequest(BaseModel):
+    book_id: str = Field(min_length=1, max_length=80)
+    lang: str = Field(default="fr", max_length=5)
+    profile: LinkProfile
+
+
+class TestResponse(BaseModel):
+    book: Book
+    links: searxng.WebLinks
+
+
+@admin.get("/info", response_model=AdminInfo)
+async def admin_info() -> AdminInfo:
+    return AdminInfo(fields=FIELDS, searxng=bool(settings.searxng_url))
+
+
+@admin.get("/profiles", response_model=list[LinkProfile])
+async def admin_profiles(request: Request) -> list[LinkProfile]:
+    db: Database = request.app.state.db
+    return await db.run(db.list_profiles)
+
+
+@admin.put("/profiles/{key}", response_model=LinkProfile)
+async def admin_save_profile(request: Request, key: str, profile: LinkProfile) -> LinkProfile:
+    if profile.key != key:
+        raise HTTPException(status_code=422, detail="La clé ne correspond pas à l'adresse")
+    db: Database = request.app.state.db
+    await db.run(db.save_profile, profile)
+    return profile
+
+
+@admin.delete("/profiles/{key}", status_code=204)
+async def admin_delete_profile(request: Request, key: str) -> Response:
+    db: Database = request.app.state.db
+    if not await db.run(db.delete_profile, key):
+        raise HTTPException(status_code=404, detail="Type de recherche inconnu")
+    return Response(status_code=204)
+
+
+@admin.post("/test", response_model=TestResponse)
+async def admin_test(request: Request, body: TestRequest) -> TestResponse:
+    """Essaie un type de recherche (même non enregistré) sur un livre, sans cache."""
+    if not settings.searxng_url:
+        raise HTTPException(status_code=503, detail="SearXNG n'est pas configuré (SEARXNG_URL)")
+    book = await _book_for_links(request, body.book_id, body.lang)
+    try:
+        links = await searxng.run_profile(request.app.state.http, settings.searxng_url, book,
+                                          body.profile, body.lang)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="SearXNG indisponible") from exc
+    return TestResponse(book=localize(book), links=links)
+
+
+app.include_router(admin)
 
 
 @app.get("/api/covers/{name}")

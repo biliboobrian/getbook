@@ -1,8 +1,8 @@
 import './style.css'
 import { registerSW } from 'virtual:pwa-register'
 import {
-  ApiError, bookKey, getBook, getLinks, recallBook, rememberBook, searchBooks,
-  type Book, type LinkKind, type WebLinks,
+  ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getLinks, recallBook, rememberBook,
+  searchBooks, type Book, type LinkKind, type WebLinks,
 } from './api'
 
 registerSW({ immediate: true })
@@ -173,18 +173,29 @@ let currentKey = ''
 // Liens ebook / livre audio de la page affichée (gardés si la fiche se met à jour)
 type LinksState = { kind: LinkKind; status: 'loading' | 'done' | 'error'; data?: WebLinks; error?: string }
 let linksState: LinksState | null = null
-const LINK_LABELS: Record<LinkKind, string> = { ebook: 'Ebook', audiobook: 'Livre audio' }
+
+// Boutons de recherche web (types configurés dans /admin)
+let linkKinds: LinkKind[] = cachedLinkKinds()
+let lastRender: { book: Book; loading: boolean } | null = null
+fetchLinkKinds()
+  .then((kinds) => {
+    linkKinds = kinds
+    if (!bookView.hidden && lastRender) renderBook(lastRender.book, lastRender.loading)
+  })
+  .catch(() => {})
 
 function renderLinks(container: HTMLElement) {
   if (!linksState) return container.replaceChildren()
   const { kind, status, data, error } = linksState
-  const title = el('h2', {}, `${LINK_LABELS[kind]} — résultats web`)
+  const title = el('h2', {}, `${kind.icon} ${kind.label} — résultats web`.trim())
   if (status === 'loading') return container.replaceChildren(title, el('p', { className: 'status' }, 'Recherche en cours…'))
   if (status === 'error') return container.replaceChildren(title, el('p', { className: 'status' }, error ?? 'Erreur'))
   const results = data!.results
+  const ran = data!.queries.filter((q) => q.count !== null).map((q) => q.query)
   container.replaceChildren(
     title,
-    el('p', { className: 'status' }, results.length ? `Recherche : ${data!.query}` : 'Aucun résultat trouvé.'),
+    el('p', { className: 'status' },
+      (results.length ? '' : 'Aucun résultat trouvé. ') + `Recherche : ${ran.join(' · ')}`),
     el('ul', { className: 'weblinks' }, ...results.map((r) =>
       el('li', {},
         el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer' }, r.title),
@@ -199,7 +210,7 @@ async function loadLinks(book: Book, kind: LinkKind, container: HTMLElement) {
   linksState = { kind, status: 'loading' }
   renderLinks(container)
   try {
-    const data = await getLinks(bookKey(book), kind, state.lang || 'fr')
+    const data = await getLinks(bookKey(book), kind.key, state.lang || 'fr')
     if (currentKey !== key || linksState?.kind !== kind) return
     linksState = { kind, status: 'done', data }
   } catch (err) {
@@ -217,6 +228,7 @@ function row(label: string, value: Child): Node[] {
 }
 
 function renderBook(book: Book, loading: boolean) {
+  lastRender = { book, loading }
   document.title = `${book.title} — GetBook`
   const fromSearch = (history.state as { fromSearch?: boolean } | null)?.fromSearch
   const back = el('a', { className: 'back', href: '/' }, '← ' + (fromSearch ? 'Retour aux résultats' : 'Nouvelle recherche'))
@@ -238,8 +250,8 @@ function renderBook(book: Book, loading: boolean) {
 
   const webLinks = el('section', { className: 'book-weblinks' })
   renderLinks(webLinks)
-  const linkButtons = (['ebook', 'audiobook'] as LinkKind[]).map((kind) => {
-    const b = el('button', { type: 'button', className: 'secondary' }, kind === 'ebook' ? '📖 Ebook' : '🎧 Audiobook')
+  const linkButtons = linkKinds.map((kind) => {
+    const b = el('button', { type: 'button', className: 'secondary' }, `${kind.icon} ${kind.label}`.trim())
     b.addEventListener('click', () => {
       loadLinks(book, kind, webLinks)
       webLinks.scrollIntoView({ behavior: 'smooth', block: 'start' })

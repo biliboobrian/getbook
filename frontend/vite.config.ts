@@ -2,6 +2,12 @@ import { defineConfig } from 'vite'
 import { VitePWA } from 'vite-plugin-pwa'
 
 export default defineConfig({
+  build: {
+    rollupOptions: {
+      // deux pages : l'application et l'administration (/admin/)
+      input: { main: 'index.html', admin: 'admin/index.html' },
+    },
+  },
   server: {
     // En dev, /api est proxifié vers le backend local
     proxy: { '/api': 'http://localhost:8000' },
@@ -23,7 +29,9 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,svg,png,ico,webmanifest}'],
-        navigateFallbackDenylist: [/^\/api\//, /^\/docs/],
+        // l'administration n'est ni mise en cache ni servie hors ligne
+        globIgnores: ['admin/**', 'assets/admin-*'],
+        navigateFallbackDenylist: [/^\/api\//, /^\/docs/, /^\/admin/],
         runtimeCaching: [
           {
             // Jaquettes (Google Books, Open Library)
@@ -36,7 +44,7 @@ export default defineConfig({
             },
           },
           {
-            urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
+            urlPattern: ({ url }) => url.pathname.startsWith('/api/') && !url.pathname.startsWith('/api/admin/'),
             handler: 'NetworkFirst',
             options: {
               cacheName: 'api',

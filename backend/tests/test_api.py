@@ -540,49 +540,145 @@ SEARX_RESULTS = {"results": [
 ]}
 
 
-def test_ebook_links_filtered_and_cached(client, monkeypatch):
+def searx_client(client, monkeypatch, answer=lambda q: SEARX_RESULTS, queries=None):
     monkeypatch.setattr(main.settings, "searxng_url", "http://searxng:8080")
-    queries = []
+    monkeypatch.setattr(main.settings, "admin_password", "secret")
+    log = queries if queries is not None else []
 
     def handler(req):
         if req.url.host == "searxng":
-            queries.append(req.url.params["q"])
-            return httpx.Response(200, json=SEARX_RESULTS)
+            log.append(dict(req.url.params))
+            return httpx.Response(200, json=answer(req.url.params["q"]))
         return handler_factory()(req)
 
     c = client()
     app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    r = c.get("/api/books/9782070360024/links/ebook")
+    return c
+
+
+ADMIN = {"Authorization": "Bearer secret"}
+
+
+def test_default_ebook_profile_runs_all_queries_merged_and_cached(client, monkeypatch):
+    calls = []
+    c = searx_client(client, monkeypatch, queries=calls)
+    body = c.get("/api/books/9782070360024/links/ebook").json()
+    assert [q["query"] for q in body["queries"]] == [
+        '"L\'Étranger" Albert Camus ebook epub', '"L\'Étranger" Albert Camus ebook']
+    assert all(q["count"] == 4 for q in body["queries"])
+    # libgen écarté, doublons fusionnés, fnac.com (site préféré) en tête
+    assert [x["domain"] for x in body["results"]] == ["fnac.com", "gallimard.fr"]
+    assert body["results"][0]["preferred"] is True
+    n = len(calls)
+    assert c.get("/api/books/9782070360024/links/ebook").json() == body
+    assert len(calls) == n  # cache
+
+
+def test_link_kinds_public_list(client, monkeypatch):
+    c = searx_client(client, monkeypatch)
+    kinds = c.get("/api/link-kinds").json()
+    assert [k["key"] for k in kinds] == ["ebook", "audiobook"]
+    monkeypatch.setattr(main.settings, "searxng_url", None)
+    assert c.get("/api/link-kinds").json() == []  # pas de boutons sans SearXNG
+
+
+def test_admin_requires_password(client, monkeypatch):
+    c = searx_client(client, monkeypatch)
+    assert c.get("/api/admin/profiles").status_code == 401
+    assert c.get("/api/admin/profiles", headers={"Authorization": "Bearer faux"}).status_code == 401
+    assert c.get("/api/admin/profiles", headers=ADMIN).status_code == 200
+    monkeypatch.setattr(main.settings, "admin_password", None)
+    assert c.get("/api/admin/profiles", headers=ADMIN).status_code == 503
+
+
+def test_admin_create_custom_kind_used_by_book_page(client, monkeypatch):
+    calls = []
+    c = searx_client(client, monkeypatch, queries=calls)
+    profile = {
+        "key": "bd", "label": "BD numérique", "icon": "💬", "order": 3, "mode": "fallback",
+        "queries": ['"{title}" {author} bd numérique', "{title} {isbn} izneo"],
+        "language": "fr", "engines": "duckduckgo,bing", "max_results": 1,
+        "exclude_domains": ["https://www.gallimard.fr/x"], "prefer_domains": [],
+    }
+    r = c.put("/api/admin/profiles/bd", json=profile, headers=ADMIN)
+    assert r.status_code == 200 and r.json()["exclude_domains"] == ["gallimard.fr"]
+    assert "bd" in [k["key"] for k in c.get("/api/link-kinds").json()]
+    body = c.get("/api/books/9782070360024/links/bd").json()
+    assert len(calls) == 1  # fallback : 1re requête suffisante
+    assert calls[0]["engines"] == "duckduckgo,bing" and calls[0]["language"] == "fr"
+    assert [x["domain"] for x in body["results"]] == ["fnac.com"]  # max 1, gallimard exclu
+    assert body["queries"][1]["count"] is None  # 2e requête non exécutée
+
+
+def test_fallback_runs_next_query_when_empty(client, monkeypatch):
+    calls = []
+    c = searx_client(client, monkeypatch, answer=lambda q: {"results": []} if '"' in q else SEARX_RESULTS,
+                     queries=calls)
+    p = c.get("/api/admin/profiles", headers=ADMIN).json()[1]  # audiobook
+    p.update(mode="fallback", queries=['"{title}" {author} livre audio', "{title} {author} audible"])
+    c.put("/api/admin/profiles/audiobook", json=p, headers=ADMIN)
+    body = c.get("/api/books/9782070360024/links/audiobook").json()
+    assert [q["query"] for q in body["queries"]] == ['"L\'Étranger" Albert Camus livre audio',
+                                                     "L'Étranger Albert Camus audible"]
+    assert len(calls) == 2 and body["results"]
+
+
+def test_profile_update_invalidates_cache(client, monkeypatch):
+    calls = []
+    c = searx_client(client, monkeypatch, queries=calls)
+    c.get("/api/books/9782070360024/links/ebook")
+    n = len(calls)
+    p = c.get("/api/admin/profiles", headers=ADMIN).json()[0]
+    p["queries"] = ['"{title}" {author} epub']
+    c.put("/api/admin/profiles/ebook", json=p, headers=ADMIN)
+    body = c.get("/api/books/9782070360024/links/ebook").json()
+    assert len(calls) == n + 1 and body["queries"][0]["query"].endswith("epub")
+
+
+def test_profile_validation(client, monkeypatch):
+    c = searx_client(client, monkeypatch)
+    base = {"key": "x", "label": "X", "queries": ["{title}"]}
+    assert c.put("/api/admin/profiles/x", json={**base, "queries": ["{titre} ebook"]}, headers=ADMIN).status_code == 422
+    assert c.put("/api/admin/profiles/x", json={**base, "queries": ["   "]}, headers=ADMIN).status_code == 422
+    assert c.put("/api/admin/profiles/x", json={**base, "key": "X Y"}, headers=ADMIN).status_code == 422
+    assert c.put("/api/admin/profiles/y", json=base, headers=ADMIN).status_code == 422  # clé ≠ adresse
+    assert c.put("/api/admin/profiles/x", json=base, headers=ADMIN).status_code == 200
+
+
+def test_admin_delete_and_disabled_kind(client, monkeypatch):
+    c = searx_client(client, monkeypatch)
+    p = c.get("/api/admin/profiles", headers=ADMIN).json()[1]
+    c.put("/api/admin/profiles/audiobook", json={**p, "enabled": False}, headers=ADMIN)
+    assert [k["key"] for k in c.get("/api/link-kinds").json()] == ["ebook"]
+    assert c.get("/api/books/9782070360024/links/audiobook").status_code == 404
+    assert c.delete("/api/admin/profiles/ebook", headers=ADMIN).status_code == 204
+    assert c.delete("/api/admin/profiles/ebook", headers=ADMIN).status_code == 404
+    assert c.get("/api/link-kinds").json() == []
+
+
+def test_admin_test_unsaved_profile(client, monkeypatch):
+    calls = []
+    c = searx_client(client, monkeypatch, queries=calls)
+    draft = {"key": "essai", "label": "Essai", "queries": ["{title} {publisher} {year} {isbn}"]}
+    r = c.post("/api/admin/test", json={"book_id": "9782070360024", "profile": draft}, headers=ADMIN)
     assert r.status_code == 200
     body = r.json()
-    assert body["query"] == '"L\'Étranger" Albert Camus ebook epub'
-    assert [x["domain"] for x in body["results"]] == ["fnac.com", "gallimard.fr"]  # libgen écarté, sans doublon
-    assert c.get("/api/books/9782070360024/links/ebook").json() == body
-    assert len(queries) == 1  # servi depuis le cache
+    assert body["book"]["title"] == "L'Étranger"
+    assert body["links"]["queries"][0]["query"] == "L'Étranger Gallimard 1942 9782070360024"
+    assert c.get("/api/admin/profiles", headers=ADMIN).json()[-1]["key"] != "essai"  # non enregistré
 
 
-def test_audiobook_query(client, monkeypatch):
-    monkeypatch.setattr(main.settings, "searxng_url", "http://searxng:8080")
-    queries = []
-
-    def handler(req):
-        if req.url.host == "searxng":
-            queries.append(req.url.params["q"])
-            return httpx.Response(200, json={"results": []})
-        return handler_factory()(req)
-
-    c = client()
-    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    assert c.get("/api/books/9782070360024/links/audiobook").json()["results"] == []
-    # rien avec le titre exact : nouvel essai sans guillemets
-    assert queries == ['"L\'Étranger" Albert Camus livre audio', "L'Étranger Albert Camus livre audio"]
-    assert c.get("/api/books/9782070360024/links/autre").status_code == 422
+def test_render_placeholders():
+    from app.models import Book
+    from app.profiles import render
+    b = Book(id="x", title="Les Evadées. partie 1", authors=["Marc Lévy"], published_date="2026-03")
+    assert render('"{title}" {author} {year} {publisher}', b) == '"Les Evadées" Marc Lévy 2026'
+    assert render('"{publisher}" {title}', b) == "Les Evadées"  # variable vide entre guillemets
 
 
 def test_links_without_searxng(client, monkeypatch):
     monkeypatch.setattr(main.settings, "searxng_url", None)
     assert client().get("/api/books/9782070360024/links/ebook").status_code == 503
-
 
 
 def test_swisscovery_multi_volume_record_not_attached_to_one_isbn():
