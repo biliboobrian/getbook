@@ -174,6 +174,9 @@ let currentKey = ''
 // Liens ebook / livre audio de la page affichée (gardés si la fiche se met à jour)
 type LinksState = { kind: LinkKind; status: 'loading' | 'done' | 'error'; data?: WebLinks; error?: string }
 let linksState: LinksState | null = null
+// Zone des liens actuellement affichée : la page est redessinée quand la fiche se met à jour,
+// la réponse doit aller dans la zone visible et non dans celle du clic
+let linksContainer: HTMLElement | null = null
 
 // Boutons de recherche web (types configurés dans /admin)
 let linkKinds: LinkKind[] = cachedLinkKinds()
@@ -206,22 +209,23 @@ function renderLinks(container: HTMLElement) {
   )
 }
 
-async function loadLinks(book: Book, kind: LinkKind, container: HTMLElement) {
+async function loadLinks(book: Book, kind: LinkKind) {
   const key = currentKey
-  linksState = { kind, status: 'loading' }
-  renderLinks(container)
+  const state0: LinksState = { kind, status: 'loading' }
+  linksState = state0
+  if (linksContainer) renderLinks(linksContainer)
   try {
     const data = await getLinks(bookKey(book), kind.key, state.lang || 'fr')
-    if (currentKey !== key || linksState?.kind !== kind) return
+    if (currentKey !== key || linksState !== state0) return
     linksState = { kind, status: 'done', data }
   } catch (err) {
-    if (currentKey !== key || linksState?.kind !== kind) return
+    if (currentKey !== key || linksState !== state0) return
     const msg = err instanceof ApiError && err.status === 503
       ? 'Recherche web indisponible (SearXNG non configuré).'
       : 'Recherche web indisponible pour le moment.'
     linksState = { kind, status: 'error', error: msg }
   }
-  renderLinks(container)
+  if (linksContainer) renderLinks(linksContainer)
 }
 
 function row(label: string, value: Child): Node[] {
@@ -250,11 +254,12 @@ function renderBook(book: Book, loading: boolean) {
   shareBtn?.addEventListener('click', () => navigator.share({ title: book.title, url: location.href }).catch(() => {}))
 
   const webLinks = el('section', { className: 'book-weblinks' })
+  linksContainer = webLinks
   renderLinks(webLinks)
   const linkButtons = linkKinds.map((kind) => {
     const b = el('button', { type: 'button', className: 'secondary' }, `${kind.icon} ${kind.label}`.trim())
     b.addEventListener('click', () => {
-      loadLinks(book, kind, webLinks)
+      loadLinks(book, kind)
       webLinks.scrollIntoView({ behavior: 'smooth', block: 'start' })
     })
     return b
