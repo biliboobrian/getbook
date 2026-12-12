@@ -2,7 +2,7 @@
 
 Application **PWA installable** de recherche de **métadonnées de livres** : titre, auteurs, jaquette, synopsis, éditeur, date, ISBN, pages, genres.
 
-Sources : **Google Books** et **Open Library**, interrogées en parallèle. Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur, puis chaque fiche est complétée par l'autre source.
+Sources : **Google Books**, **BnF** (catalogue général, idéal pour les livres français et les nouveautés) et **Open Library**, interrogées en parallèle. Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur, puis chaque fiche est complétée par l'autre source.
 
 Une **seule image Docker** : l'API FastAPI sert à la fois `/api/*` et le front compilé à la racine.
 

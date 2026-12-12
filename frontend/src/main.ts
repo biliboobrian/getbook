@@ -55,7 +55,7 @@ function cover(book: Book, big = false): HTMLElement {
   return img
 }
 
-const SOURCE_NAMES: Record<string, string> = { google_books: 'Google Books', openlibrary: 'Open Library' }
+const SOURCE_NAMES: Record<string, string> = { google_books: 'Google Books', bnf: 'BnF', openlibrary: 'Open Library' }
 
 // --- Résultats ---
 let state = { q: '', lang: 'fr', page: 1, books: [] as Book[] }

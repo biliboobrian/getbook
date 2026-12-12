@@ -23,6 +23,22 @@ GOOGLE = {
         }
     ]
 }
+BNF_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<srw:searchRetrieveResponse xmlns:srw="http://www.loc.gov/zing/srw/">
+<srw:records><srw:record><srw:recordData>
+<oai_dc:dc xmlns:oai_dc="http://www.openarchives.org/OAI/2.0/oai_dc/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <dc:identifier>http://catalogue.bnf.fr/ark:/12148/cb48853008g</dc:identifier>
+  <dc:title>Les Evadées. partie 1</dc:title>
+  <dc:creator>Lévy, Marc (1961-....)</dc:creator>
+  <dc:publisher>Robert Laffont / Versilio (Paris)</dc:publisher>
+  <dc:date>2026</dc:date>
+  <dc:identifier>ISBN 9782221243626</dc:identifier>
+  <dc:format>1 volume/387 pages ; 23 cm</dc:format>
+  <dc:language>fre</dc:language>
+</oai_dc:dc>
+</srw:recordData></srw:record></srw:records>
+</srw:searchRetrieveResponse>"""
+
 OPENLIB = {
     "docs": [
         {   # même livre (même ISBN) : doit être fusionné
@@ -34,10 +50,12 @@ OPENLIB = {
 }
 
 
-def handler_factory(google_status=200, ol_status=200):
+def handler_factory(google_status=200, ol_status=200, bnf_status=200):
     def handler(req: httpx.Request) -> httpx.Response:
         if req.url.host == "www.googleapis.com":
             return httpx.Response(google_status, json=GOOGLE)
+        if req.url.host == "catalogue.bnf.fr":
+            return httpx.Response(bnf_status, content=BNF_XML.encode())
         if req.url.path == "/search.json":
             return httpx.Response(ol_status, json=OPENLIB)
         if req.url.path == "/works/OL1W.json":
@@ -61,7 +79,8 @@ def test_search_merges_sources(client):
     r = client().get("/api/books", params={"q": "camus"})
     assert r.status_code == 200
     books = r.json()["books"]
-    assert [b["title"] for b in books] == ["L'Étranger", "La Peste"]
+    # entrelacé : 1er Google, 1er BnF, (1er OL fusionné avec Google), 2e OL
+    assert [b["title"] for b in books] == ["L'Étranger", "Les Evadées. partie 1", "La Peste"]
     b = books[0]
     assert b["sources"] == ["google_books", "openlibrary"]
     assert b["description"] == "Aujourd'hui, maman est morte."
@@ -70,15 +89,27 @@ def test_search_merges_sources(client):
     assert b["openlibrary_work"] == "OL1W"
 
 
+def test_bnf_record(client):
+    books = client().get("/api/books", params={"q": "evadees"}).json()["books"]
+    b = next(b for b in books if b["sources"] == ["bnf"])
+    assert b["authors"] == ["Marc Lévy"]
+    assert b["publisher"] == "Robert Laffont / Versilio"
+    assert b["published_date"] == "2026"
+    assert b["isbn_13"] == "9782221243626"
+    assert b["page_count"] == 387
+    assert b["language"] == "fr"
+    assert "cb48853008g" in b["cover_url"]
+
+
 def test_search_partial_failure(client):
     r = client(google_status=503).get("/api/books", params={"q": "camus"})
     assert r.status_code == 200
     assert r.json()["errors"] == ["Google Books indisponible"]
-    assert len(r.json()["books"]) == 2
+    assert len(r.json()["books"]) == 3
 
 
 def test_search_all_sources_down(client):
-    r = client(google_status=500, ol_status=500).get("/api/books", params={"q": "camus"})
+    r = client(google_status=500, ol_status=500, bnf_status=500).get("/api/books", params={"q": "camus"})
     assert r.status_code == 502
 
 

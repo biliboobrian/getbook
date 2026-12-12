@@ -1,5 +1,6 @@
 import re
 import unicodedata
+from itertools import zip_longest
 
 from .models import Book
 from .utils import isbn10_to_13
@@ -31,19 +32,23 @@ def _fill(target: Book, other: Book) -> None:
     target.links = {**other.links, **target.links}
 
 
+def _interleave(lists: tuple[list[Book], ...]) -> list[Book]:
+    """1er de chaque source, puis 2e de chaque source, etc."""
+    return [b for rank in zip_longest(*lists) for b in rank if b is not None]
+
+
 def merge(*lists: list[Book]) -> list[Book]:
-    """Fusionne les résultats (ordre de priorité = ordre des listes), sans doublons."""
+    """Fusionne les résultats des sources (entrelacés par rang), sans doublons."""
     out: list[Book] = []
     index: dict[str, Book] = {}
-    for books in lists:
-        for book in books:
-            keys = _keys(book)
-            existing = next((index[k] for k in keys if k in index), None)
-            if existing:
-                _fill(existing, book)
-            else:
-                existing = book.model_copy(deep=True)
-                out.append(existing)
-            for k in _keys(existing):
-                index.setdefault(k, existing)
+    for book in _interleave(lists):
+        keys = _keys(book)
+        existing = next((index[k] for k in keys if k in index), None)
+        if existing:
+            _fill(existing, book)
+        else:
+            existing = book.model_copy(deep=True)
+            out.append(existing)
+        for k in _keys(existing):
+            index.setdefault(k, existing)
     return out

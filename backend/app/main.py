@@ -12,7 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import get_settings
 from .merge import merge
 from .models import DescriptionResponse, SearchResponse
-from .sources import google, openlibrary
+from .sources import bnf, google, openlibrary
 from .utils import TTLCache, looks_like_isbn
 
 log = logging.getLogger("getbook")
@@ -55,9 +55,10 @@ async def search_books(
 
     isbn = looks_like_isbn(q)
     client: httpx.AsyncClient = request.app.state.http
-    names = ["Google Books", "Open Library"]
+    names = ["Google Books", "BnF", "Open Library"]
     results = await asyncio.gather(
         google.search(client, q, isbn, lang, page, limit, settings.google_books_api_key),
+        bnf.search(client, q, isbn, lang, page, limit),
         openlibrary.search(client, q, isbn, lang, page, limit),
         return_exceptions=True,
     )
