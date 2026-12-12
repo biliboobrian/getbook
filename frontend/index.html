@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="GetBook — métadonnées de livres : titre, auteur, jaquette, synopsis, éditeur" />
+    <title>GetBook</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <h1>GetBook</h1>
+      <button id="install-btn" class="install" hidden>Installer</button>
+    </header>
+    <main>
+      <form id="search-form" class="search" role="search">
+        <input id="q" name="q" type="search" placeholder="Titre, auteur ou ISBN…" autocomplete="off" required />
+        <select id="lang" name="lang" aria-label="Langue">
+          <option value="fr">Français</option>
+          <option value="en">Anglais</option>
+          <option value="">Toutes langues</option>
+        </select>
+        <button type="submit">Chercher</button>
+      </form>
+      <p id="status" class="status" role="status"></p>
+      <ul id="results" class="grid"></ul>
+      <button id="more" class="more" hidden>Plus de résultats</button>
+    </main>
+
+    <dialog id="detail" class="detail">
+      <form method="dialog"><button class="close" aria-label="Fermer">×</button></form>
+      <div id="detail-body"></div>
+    </dialog>
+
+    <p id="offline" class="offline" hidden>Hors ligne</p>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

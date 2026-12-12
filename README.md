@@ -1,0 +1,91 @@
+# getbook
+
+Application **PWA installable** de recherche de **métadonnées de livres** : titre, auteurs, jaquette, synopsis, éditeur, date, ISBN, pages, genres.
+
+Sources : **Google Books** et **Open Library**, interrogées en parallèle. Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur, puis chaque fiche est complétée par l'autre source.
+
+Une **seule image Docker** : l'API FastAPI sert à la fois `/api/*` et le front compilé à la racine.
+
+```
+getbook/
+├── frontend/   PWA (Vite + TypeScript + vite-plugin-pwa)
+├── backend/    API (FastAPI + httpx)
+└── Dockerfile  build du front puis image Python qui sert le tout
+```
+
+## Lancer avec Docker
+
+```bash
+cp .env.example .env      # renseigner GOOGLE_BOOKS_API_KEY (recommandé)
+docker compose up -d --build
+```
+
+→ http://localhost:8080 (app) · http://localhost:8080/docs (doc de l'API)
+
+### Sur le serveur (image Docker Hub)
+
+```yaml
+services:
+  getbook:
+    image: <user>/getbook:latest
+    restart: unless-stopped
+    environment:
+      GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY}
+    ports:
+      - "8080:8000"
+```
+
+La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derrière ton reverse proxy / domaine.
+
+## API
+
+| Méthode | Route | Paramètres |
+|---|---|---|
+| GET | `/api/books` | `q` (titre, auteur ou ISBN, requis), `lang` (`fr` par défaut, vide = toutes), `page`, `limit` (20) |
+| GET | `/api/openlibrary/works/{OLxxxW}/description` | synopsis Open Library d'une œuvre |
+| GET | `/api/health` | — |
+
+Un ISBN-10 ou ISBN-13, avec ou sans tirets, déclenche une recherche exacte par ISBN.
+Si une source tombe, l'autre répond quand même (`errors` dans la réponse).
+
+## Configuration
+
+| Variable | Défaut | Rôle |
+|---|---|---|
+| `GOOGLE_BOOKS_API_KEY` | — | Clé Google Books. **Fortement recommandée** : sans clé, le quota anonyme est partagé et souvent épuisé (erreurs 429), seule Open Library répond alors |
+| `CACHE_TTL` | `600` | Durée du cache des recherches (s) |
+| `REQUEST_TIMEOUT` | `10` | Timeout des appels aux sources (s) |
+| `PORT` | `8080` | Port exposé (docker-compose) |
+
+Obtenir une clé Google Books (gratuit) : [Google Cloud Console](https://console.cloud.google.com/) → activer **Books API** → *Identifiants* → *Créer une clé API*.
+
+## Développement
+
+```bash
+# API (terminal 1)
+cd backend
+python -m venv .venv && . .venv/bin/activate     # Windows : .venv\Scripts\activate
+pip install -r requirements-dev.txt
+pytest
+uvicorn app.main:app --reload                    # http://localhost:8000
+
+# Front (terminal 2)
+cd frontend
+npm install
+npm run dev                                      # http://localhost:5173, /api proxifié vers :8000
+```
+
+## CI : image Docker Hub
+
+Le workflow [.github/workflows/docker.yml](.github/workflows/docker.yml) lance les tests, puis construit l'image (amd64 + arm64) et la pousse sous `<DOCKERHUB_USERNAME>/getbook` :
+
+- push sur `main` → `latest` et `sha-xxxxxxx`
+- tag `v1.2.3` → `1.2.3` et `1.2`
+- pull request → tests + build, sans push
+
+À configurer dans *Settings → Secrets and variables → Actions* :
+
+| Type | Nom | Valeur |
+|---|---|---|
+| Variable | `DOCKERHUB_USERNAME` | nom d'utilisateur Docker Hub |
+| Secret | `DOCKERHUB_TOKEN` | access token Docker Hub (Read & Write) |

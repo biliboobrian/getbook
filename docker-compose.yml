@@ -1,0 +1,10 @@
+services:
+  getbook:
+    # Image publiée par la CI ; remplacer par « build: . » pour construire localement
+    image: ${GETBOOK_IMAGE:-getbook:local}
+    build: .
+    restart: unless-stopped
+    environment:
+      GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY:-}
+    ports:
+      - "${PORT:-8080}:8000"

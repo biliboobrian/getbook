@@ -1,0 +1,15 @@
+# Front
+node_modules/
+dist/
+dev-dist/
+# Back
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+backend/static/
+# Divers
+.env
+.env.local
+*.log
+.DS_Store
