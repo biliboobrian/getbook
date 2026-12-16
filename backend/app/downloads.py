@@ -174,7 +174,9 @@ def fetch(url: str, target: Path, cache_dir: Path, max_bytes: int, on_progress) 
 
     # conversion : ffmpeg ne donne pas d'avancement à yt-dlp ; il est estimé d'après la
     # taille du fichier en cours d'écriture et la durée du contenu
-    watcher: dict[str, Any] = {}
+    # yt-dlp peut signaler deux fois le début d'une même conversion : un seul suivi par fichier,
+    # et tous arrêtés à la fin de la conversion (elles se font l'une après l'autre)
+    watchers: dict[str, tuple[threading.Event, threading.Thread]] = {}
 
     def watch(info: dict, out: Path, expected: float, stop: threading.Event) -> None:
         while not stop.wait(1.0):
@@ -184,24 +186,31 @@ def fetch(url: str, target: Path, cache_dir: Path, max_bytes: int, on_progress) 
                 continue
             report(info, min(size / expected, 0.99), "convert")
 
+    def stop_watchers() -> None:
+        for stop, thread in watchers.values():
+            stop.set()
+            if thread is not threading.current_thread():
+                thread.join()
+        watchers.clear()
+
     def pp_hook(d: dict) -> None:
         if d.get("postprocessor") != "ExtractAudio":
             return
         info = d.get("info_dict") or {}
         if d.get("status") == "started":
-            report(info, 0.0, "convert")
             source, duration = info.get("filepath"), info.get("duration")
+            key = str(Path(source).with_suffix("")) if source else ""
+            if key in watchers:
+                return
+            report(info, 0.0, "convert")
             if source and duration:
                 stop = threading.Event()
                 out = Path(source).with_suffix("." + AUDIO_FORMAT)
                 t = threading.Thread(target=watch, args=(info, out, duration * AUDIO_BYTES_PER_SEC, stop), daemon=True)
-                watcher.update(stop=stop, thread=t)
+                watchers[key] = (stop, t)
                 t.start()
         elif d.get("status") == "finished":
-            if watcher:
-                watcher["stop"].set()
-                watcher["thread"].join()
-                watcher.clear()
+            stop_watchers()
             report(info, 1.0, "convert")
 
     opts = _base_options(cache_dir) | {
@@ -224,8 +233,7 @@ def fetch(url: str, target: Path, cache_dir: Path, max_bytes: int, on_progress) 
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([url])
     finally:
-        if watcher:
-            watcher["stop"].set()
+        stop_watchers()
 
 
 AUDIO_TYPES = {".webm": "audio/webm", ".m4a": "audio/mp4", ".mp4": "audio/mp4", ".opus": "audio/ogg",

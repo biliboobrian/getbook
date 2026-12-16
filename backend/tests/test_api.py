@@ -978,6 +978,50 @@ def test_download_tracks_playable(client, monkeypatch):
     assert c.get("/api/downloads/00000000000000000000/tracks").status_code == 404
 
 
+def test_conversion_progress_watchers_stopped(monkeypatch, tmp_path):
+    """yt-dlp signale parfois deux fois le début d'une conversion : un seul suivi par
+    fichier, arrêté à la fin (sinon « conversion 33 % » restait affiché pendant les
+    chapitres suivants, et le suivi ne s'arrêtait jamais)."""
+    import sys
+    import threading
+    import types
+    from app import downloads
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def download(self, urls):
+            pp = self.opts["postprocessor_hooks"][0]
+            dl = self.opts["progress_hooks"][0]
+            for n in (1, 2):
+                src = tmp_path / f"{n:03d} - ch.webm"
+                info = {"filepath": str(src), "duration": 60, "playlist_index": n, "n_entries": 2}
+                dl({"status": "downloading", "downloaded_bytes": 50, "total_bytes": 100, "info_dict": info})
+                pp({"postprocessor": "ExtractAudio", "status": "started", "info_dict": info})
+                pp({"postprocessor": "ExtractAudio", "status": "started", "info_dict": info})
+                src.with_suffix(".m4a").write_bytes(b"x" * 100)
+                done = info | {"filepath": str(src.with_suffix(".m4a"))}
+                pp({"postprocessor": "ExtractAudio", "status": "finished", "info_dict": done})
+                pp({"postprocessor": "ExtractAudio", "status": "finished", "info_dict": done})
+
+    monkeypatch.setitem(sys.modules, "yt_dlp", types.SimpleNamespace(YoutubeDL=FakeYDL))
+    before = threading.active_count()
+    events = []
+    downloads.fetch("https://archive.org/details/x", tmp_path, tmp_path, 10**9, lambda p, ph="download": events.append((ph, p)))
+    time.sleep(1.2)  # un suivi oublié aurait encore signalé quelque chose
+    assert threading.active_count() == before
+    assert events[-1] == ("convert", 1.0)
+    assert events.count(("convert", 0.0)) == 1  # un seul début signalé pour le chapitre 1
+    assert ("convert", 0.5) in events  # début du chapitre 2 (la moitié du livre)
+
+
 def test_downloads_listed_for_library(client, monkeypatch):
     """Bibliothèque commune : tous les fichiers préparés, avec le livre d'origine."""
     c = client()
