@@ -125,6 +125,8 @@ def client():
         app.state.db.clear()
         app.state.downloads.policy = DEFAULT_POLICY
         app.state.db.conn.execute("DELETE FROM media_probes")
+        app.state.db.conn.execute("DELETE FROM downloads")
+        shutil.rmtree(app.state.downloads.dir, ignore_errors=True)
         shutil.rmtree(app.state.covers.dir, ignore_errors=True)
         app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler_factory(**kw)))
         return c
@@ -833,7 +835,7 @@ def fake_ytdlp(monkeypatch, meta: dict, files: dict[str, bytes] | None = None):
     def fetch(url, target, cache_dir, max_bytes, on_progress):
         on_progress(0.5)
         on_progress(0.5, "convert")
-        for name, data in (files or {"Titre.mp3": b"audio" * 100}).items():
+        for name, data in (files or {"Titre.m4a": b"audio" * 100}).items():
             (target / name).write_bytes(data)
 
     monkeypatch.setattr(downloads, "probe", probe)
@@ -913,16 +915,16 @@ def test_download_creative_commons(client, monkeypatch):
     assert c.get("/api/media/check", params={"url": url}).json()["allowed"] is True
     job = c.post("/api/downloads", json={"url": url}).json()
     done = wait_done(c, job["id"])
-    assert done["status"] == "done" and done["filename"] == "Titre.mp3" and done["size"] == 500
-    assert done["format"] == "mp3" and done["phase"] is None
+    assert done["status"] == "done" and done["filename"] == "Titre.m4a" and done["size"] == 500
+    assert done["format"] == "m4a" and done["phase"] is None
     r = c.get(f"/api/downloads/{job['id']}/file")
     assert r.status_code == 200 and r.content == b"audio" * 100
-    assert "attachment" in r.headers["content-disposition"] and r.headers["content-type"] == "audio/mpeg"
+    assert "attachment" in r.headers["content-disposition"] and r.headers["content-type"] == "audio/mp4"
     assert c.post("/api/downloads", json={"url": url}).json()["status"] == "done"  # déjà prêt
 
 
-def test_download_redone_when_not_mp3(client, monkeypatch):
-    """Un fichier préparé avant la conversion MP3 (ex. .m4a) est refait à la demande suivante."""
+def test_download_redone_in_current_format(client, monkeypatch):
+    """Un fichier préparé dans un ancien format (ex. MP3) est refait en AAC à la demande suivante."""
     from app.downloads import job_id
     c = client()
     fake_ytdlp(monkeypatch, {"license": "Creative Commons Attribution license (reuse allowed)"})
@@ -930,14 +932,14 @@ def test_download_redone_when_not_mp3(client, monkeypatch):
     jid = job_id(url)
     downloader = c.app.state.downloads
     (downloader.dir / jid).mkdir(parents=True)
-    (downloader.dir / jid / "Titre.m4a").write_bytes(b"old")
-    old = {"id": jid, "url": url, "status": "done", "filename": "Titre.m4a", "size": 3}
+    (downloader.dir / jid / "Titre.mp3").write_bytes(b"old")
+    old = {"id": jid, "url": url, "status": "done", "filename": "Titre.mp3", "size": 3, "format": "mp3"}
     downloader.db.conn.execute("INSERT INTO downloads (id, data, accessed_at) VALUES (?, ?, ?)",
                                (jid, json.dumps(old), time.time()))
     assert c.post("/api/downloads", json={"url": url}).json()["status"] == "queued"
     done = wait_done(c, jid)
-    assert done["filename"] == "Titre.mp3" and done["format"] == "mp3"
-    assert not (downloader.dir / jid / "Titre.m4a").exists()
+    assert done["filename"] == "Titre.m4a" and done["format"] == "m4a"
+    assert not (downloader.dir / jid / "Titre.mp3").exists()
 
 
 def test_download_archive_chapters_zipped(client, monkeypatch):
@@ -976,12 +978,33 @@ def test_download_tracks_playable(client, monkeypatch):
     assert c.get("/api/downloads/00000000000000000000/tracks").status_code == 404
 
 
+def test_downloads_listed_for_library(client, monkeypatch):
+    """Bibliothèque commune : tous les fichiers préparés, avec le livre d'origine."""
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": "Creative Commons Attribution license (reuse allowed)"})
+    book = {"key": "9782070360024", "title": "L'Étranger", "authors": ["Albert Camus"], "cover": "/api/covers/x-l.webp"}
+    a = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=a", "book": book}).json()
+    b = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=b"}).json()
+    wait_done(c, a["id"]), wait_done(c, b["id"])
+    jobs = c.get("/api/downloads").json()
+    assert {j["id"] for j in jobs} == {a["id"], b["id"]}
+    assert next(j for j in jobs if j["id"] == a["id"])["book"] == book
+    # livre retrouvé plus tard pour un fichier déjà prêt
+    c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=b", "book": book})
+    assert c.get("/api/downloads").json()[0] == c.get(f"/api/downloads/{b['id']}").json()
+    assert c.get(f"/api/downloads/{b['id']}").json()["book"]["title"] == "L'Étranger"
+    # fichier supprimé du serveur : plus dans la bibliothèque
+    import shutil
+    shutil.rmtree(app.state.downloads.dir / a["id"])
+    assert [j["id"] for j in c.get("/api/downloads").json()] == [b["id"]]
+
+
 def test_download_single_track(client, monkeypatch):
     c = client()
     fake_ytdlp(monkeypatch, {"license": "Creative Commons Attribution license (reuse allowed)"})
     job = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=piste"}).json()
     wait_done(c, job["id"])
-    assert c.get(f"/api/downloads/{job['id']}/tracks").json() == [{"index": 0, "name": "Titre.mp3", "size": 500}]
+    assert c.get(f"/api/downloads/{job['id']}/tracks").json() == [{"index": 0, "name": "Titre.m4a", "size": 500}]
     r = c.get(f"/api/downloads/{job['id']}/tracks/0", headers={"Range": "bytes=0-4"})
     assert r.status_code == 206 and r.content == b"audio"
 

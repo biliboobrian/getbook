@@ -1,13 +1,8 @@
-// Bibliothèque d'écoute : les fichiers préparés depuis cet appareil, gardés en local
-// (avec le livre d'origine pour la jaquette, et la position d'écoute pour reprendre).
-import type { DownloadJob, Track } from './api'
+// Bibliothèque d'écoute : les livres audio du serveur (communs à tous les appareils),
+// avec, gardées sur cet appareil, la position d'écoute et la liste des pistes.
+import type { BookRef, DownloadJob, Track } from './api'
 
-export interface LibraryBook {
-  key: string
-  title: string
-  authors: string[]
-  cover: string | null
-}
+export type LibraryBook = BookRef
 
 export interface LibraryItem {
   id: string // identifiant du téléchargement sur le serveur
@@ -92,6 +87,29 @@ export function updateItem(id: string, change: Partial<LibraryItem>, notify = tr
       /* sans conséquence */
     }
   }
+}
+
+/** Aligne la bibliothèque sur le serveur : ajoute ses fichiers prêts, met à jour titre,
+ * livre et taille, retire ce qui n'y est plus ; garde positions et pistes connues. */
+export function syncLibrary(jobs: DownloadJob[]): void {
+  const local = new Map(read().map((i) => [i.id, i]))
+  const now = Date.now()
+  const items = jobs.filter((j) => j.status === 'done').map((job, n): LibraryItem => {
+    const known = local.get(job.id)
+    const sameFile = known?.filename === job.filename
+    return {
+      ...known,
+      id: job.id,
+      title: job.title ?? job.filename ?? 'Sans titre',
+      uploader: job.uploader,
+      filename: job.filename ?? '',
+      size: job.size,
+      book: job.book ?? known?.book ?? null,
+      addedAt: known?.addedAt ?? now - n, // ordre du serveur pour les nouveaux
+      tracks: sameFile ? known?.tracks : undefined,
+    }
+  })
+  write(items)
 }
 
 export function removeFromLibrary(id: string): void {

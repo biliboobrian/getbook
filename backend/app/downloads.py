@@ -1,6 +1,6 @@
 """Téléchargement (yt-dlp) des liens web des sites pris en charge (YouTube, Dailymotion,
 Vimeo, SoundCloud, archive.org / LibriVox). Le fichier est préparé sur le serveur à partir
-de la meilleure piste audio disponible, converti en MP3 (lisible partout) avec ffmpeg, puis
+de la meilleure piste audio disponible, converti en AAC (.m4a, lisible partout) avec ffmpeg, puis
 proposé au téléchargement dans l'app.
 
 La licence déclarée par la source n'est pas une condition : elle est affichée à côté du
@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .db import Database
 from .licenses import DEFAULT_POLICY, LicensePolicy, SeenLicense
@@ -30,9 +30,11 @@ POLICY_KEY = "licenses"  # réglage de l'administration (app_settings)
 CHECK_TTL = 7 * 24 * 3600
 CHECK_ERROR_TTL = 15 * 60
 MAX_ENTRIES = 300  # chapitres d'un livre audio (archive.org)
-AUDIO_FORMAT = "mp3"  # format livré ; un fichier préparé dans un autre format est refait
-MP3_KBPS = 128  # débit constant, suffisant pour la voix (livres audio)
-MP3_BYTES_PER_SEC = MP3_KBPS * 1000 / 8  # sert à estimer l'avancement de la conversion
+# AAC (.m4a) : lu par iPhone, Android et ordinateurs ; à débit égal, nettement meilleur que
+# le MP3 (64 kbit/s ≈ MP3 128 kbit/s pour la voix), donc des fichiers deux fois plus petits
+AUDIO_FORMAT = "m4a"  # format livré ; un fichier préparé dans un autre format est refait
+AUDIO_KBPS = 64  # suffisant pour la voix (livres audio)
+AUDIO_BYTES_PER_SEC = AUDIO_KBPS * 1000 / 8  # sert à estimer l'avancement de la conversion
 
 SCHEMA = """
 DROP TABLE IF EXISTS media_checks;     -- remplacée par media_probes (verdict recalculé)
@@ -69,6 +71,14 @@ class Probe(BaseModel):
     extractor: str | None = None
 
 
+class BookRef(BaseModel):
+    """Livre de la page où le lien a été trouvé (jaquette et titre dans la bibliothèque)."""
+    key: str = Field(max_length=200)
+    title: str = Field(max_length=500)
+    authors: list[str] = Field(default_factory=list, max_length=20)
+    cover: str | None = Field(default=None, max_length=500)
+
+
 class DownloadJob(BaseModel):
     id: str
     url: str
@@ -81,6 +91,7 @@ class DownloadJob(BaseModel):
     filename: str | None = None
     size: int | None = None
     format: str | None = None  # format audio livré (AUDIO_FORMAT au moment de la préparation)
+    book: BookRef | None = None
     error: str | None = None
 
 
@@ -148,7 +159,7 @@ def probe(url: str, cache_dir: Path) -> dict[str, Any]:
 
 def fetch(url: str, target: Path, cache_dir: Path, max_bytes: int, on_progress) -> None:
     """Télécharge la meilleure piste audio (ou le fichier de chaque chapitre) dans target,
-    puis la convertit en MP3 ; un fichier déjà en MP3 est gardé tel quel."""
+    puis la convertit en AAC (.m4a)."""
     import yt_dlp
 
     def report(info: dict, part: float, phase: str) -> None:
@@ -161,8 +172,8 @@ def fetch(url: str, target: Path, cache_dir: Path, max_bytes: int, on_progress) 
             if total:
                 report(d.get("info_dict") or {}, d["downloaded_bytes"] / total, "download")
 
-    # conversion MP3 : ffmpeg ne donne pas d'avancement à yt-dlp ; il est estimé d'après la
-    # taille du MP3 en cours d'écriture et la durée du contenu
+    # conversion : ffmpeg ne donne pas d'avancement à yt-dlp ; il est estimé d'après la
+    # taille du fichier en cours d'écriture et la durée du contenu
     watcher: dict[str, Any] = {}
 
     def watch(info: dict, out: Path, expected: float, stop: threading.Event) -> None:
@@ -183,7 +194,7 @@ def fetch(url: str, target: Path, cache_dir: Path, max_bytes: int, on_progress) 
             if source and duration:
                 stop = threading.Event()
                 out = Path(source).with_suffix("." + AUDIO_FORMAT)
-                t = threading.Thread(target=watch, args=(info, out, duration * MP3_BYTES_PER_SEC, stop), daemon=True)
+                t = threading.Thread(target=watch, args=(info, out, duration * AUDIO_BYTES_PER_SEC, stop), daemon=True)
                 watcher.update(stop=stop, thread=t)
                 t.start()
         elif d.get("status") == "finished":
@@ -194,10 +205,11 @@ def fetch(url: str, target: Path, cache_dir: Path, max_bytes: int, on_progress) 
             report(info, 1.0, "convert")
 
     opts = _base_options(cache_dir) | {
-        # un MP3 fourni par la source (LibriVox) évite un réencodage ; sinon la meilleure piste
-        "format": "bestaudio[ext=mp3]/bestaudio/best",
+        # meilleure piste audio ; Opus (YouTube) de préférence à une piste AAC déjà compressée
+        # qu'ffmpeg recopierait sans la réduire
+        "format": "bestaudio[acodec^=opus]/bestaudio/best",
         "postprocessors": [
-            {"key": "FFmpegExtractAudio", "preferredcodec": AUDIO_FORMAT, "preferredquality": str(MP3_KBPS)},
+            {"key": "FFmpegExtractAudio", "preferredcodec": AUDIO_FORMAT, "preferredquality": str(AUDIO_KBPS)},
             {"key": "FFmpegMetadata"},  # titre, auteur… lisibles par les lecteurs audio
         ],
         "outtmpl": str(target / "%(playlist_index&{:03d} - |)s%(title).120B.%(ext)s"),
@@ -329,17 +341,21 @@ class Downloader:
         return sorted(groups.values(), key=lambda g: (g.key is None, order.index(g.key) if g.key else 0, -g.count))
 
     # --- téléchargement ---
-    async def start(self, url: str) -> DownloadJob:
+    async def start(self, url: str, book: BookRef | None = None) -> DownloadJob:
         check = await self.check(url)
         if not check.allowed:
             raise PermissionError(check.reason or "téléchargement non autorisé")
         jid = job_id(url)
         job = await self.get(jid)
         if job and (job.status in ("queued", "running") or (job.status == "done" and job.format == AUDIO_FORMAT)):
+            if book and not job.book:
+                job.book = book
+                await self._save(job)
             await self.db.run(lambda: self.db.conn.execute(
                 "UPDATE downloads SET accessed_at = ? WHERE id = ?", (time.time(), jid)))
             return job
-        job = DownloadJob(id=jid, url=url, title=check.title, license=check.license, uploader=check.uploader)
+        job = DownloadJob(id=jid, url=url, title=check.title, license=check.license, uploader=check.uploader,
+                          book=book or (job.book if job else None))
         self.jobs[jid] = job
         await self._save(job)
         task = asyncio.create_task(self._run(job))
@@ -379,6 +395,18 @@ class Downloader:
             self.jobs.pop(job.id, None)
         if job.status == "done":
             await self.prune()
+
+    async def all(self) -> list[DownloadJob]:
+        """Téléchargements prêts ou en préparation, du plus récemment demandé au plus ancien
+        (bibliothèque commune à tous les appareils)."""
+        rows = await self.db.run(lambda: self.db.conn.execute(
+            "SELECT id, data FROM downloads ORDER BY accessed_at DESC").fetchall())
+        out = []
+        for jid, data in rows:
+            job = self.jobs.get(jid) or DownloadJob.model_validate_json(data)
+            if job.status in ("queued", "running") or self.file(job):
+                out.append(job)
+        return out
 
     def file(self, job: DownloadJob) -> Path | None:
         path = self.dir / job.id / (job.filename or "")

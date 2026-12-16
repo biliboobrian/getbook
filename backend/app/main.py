@@ -17,7 +17,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .config import get_settings
 from .covers import CoverStore, localize
 from .db import Database
-from .downloads import Downloader, DownloadJob, MediaCheck, Track, is_media_url, media_type
+from .downloads import BookRef, Downloader, DownloadJob, MediaCheck, Track, is_media_url, media_type
 from .fuzzy import fold, rerank
 from .licenses import LicensePolicy, LicenseRule, LicensesAdmin, describe
 from .merge import merge
@@ -353,6 +353,7 @@ def _downloader(request: Request) -> Downloader:
 
 class DownloadRequest(BaseModel):
     url: str = Field(min_length=8, max_length=2000)
+    book: BookRef | None = None
 
 
 @app.get("/api/media/check", response_model=MediaCheck)
@@ -361,12 +362,18 @@ async def media_check(request: Request, url: Annotated[str, Query(min_length=8, 
     return await _downloader(request).check(url)
 
 
+@app.get("/api/downloads", response_model=list[DownloadJob])
+async def list_downloads(request: Request) -> list[DownloadJob]:
+    """Tous les livres audio préparés sur le serveur (bibliothèque), et ceux en préparation."""
+    return await _downloader(request).all()
+
+
 @app.post("/api/downloads", response_model=DownloadJob)
 async def start_download(request: Request, body: DownloadRequest) -> DownloadJob:
     if not is_media_url(body.url):
         raise HTTPException(status_code=422, detail="Site non pris en charge")
     try:
-        return await _downloader(request).start(body.url)
+        return await _downloader(request).start(body.url, body.book)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 

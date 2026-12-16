@@ -183,21 +183,35 @@ export interface DownloadJob {
   filename: string | null
   size: number | null
   error: string | null
+  book?: BookRef | null
+}
+
+/** Livre de la page où le lien a été trouvé (titre et jaquette dans la bibliothèque). */
+export interface BookRef {
+  key: string
+  title: string
+  authors: string[]
+  cover: string | null
 }
 
 export function checkMedia(url: string): Promise<MediaCheck> {
   return get(`/api/media/check?${new URLSearchParams({ url })}`)
 }
 
-export async function startDownload(url: string): Promise<DownloadJob> {
+export async function startDownload(url: string, book?: BookRef | null): Promise<DownloadJob> {
   const res = await fetch(`${API_URL}/api/downloads`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url }),
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, book: book ?? null }),
   })
   if (!res.ok) {
     const detail = await res.json().then((d) => d.detail, () => null)
     throw new ApiError(res.status, typeof detail === 'string' ? detail : `Erreur API (${res.status})`)
   }
   return res.json()
+}
+
+/** Tous les livres audio du serveur (prêts ou en préparation). */
+export function listDownloads(): Promise<DownloadJob[]> {
+  return get('/api/downloads')
 }
 
 export function downloadStatus(id: string): Promise<DownloadJob> {

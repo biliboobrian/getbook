@@ -12,7 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 STATIC_DIR=/app/static DATA_DIR
     DENO_DIR=/tmp/deno
 # Deno : moteur JavaScript requis par yt-dlp pour YouTube
 COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
-# ffmpeg : conversion en MP3 des fichiers téléchargés par yt-dlp
+# ffmpeg : conversion en AAC (.m4a) des fichiers téléchargés par yt-dlp
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY backend/requirements.txt .

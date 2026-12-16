@@ -1,14 +1,14 @@
 import './style.css'
 import { registerSW } from 'virtual:pwa-register'
 import {
-  checkMedia, downloadFileUrl, downloadStatus, formatDuration, formatSize, isMediaUrl, shortLicense,
+  checkMedia, downloadFileUrl, downloadStatus, formatDuration, formatSize, isMediaUrl, listDownloads, shortLicense,
   startDownload, type DownloadJob, type MediaCheck,
   ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getLinks, recallBook, recentBooks, rememberBook,
   searchBooks, type Book, type LinkKind, type WebLinks,
 } from './api'
 import { icon, type IconName } from './icons'
 import {
-  addToLibrary, libraryItems, listened, onLibraryChange, removeFromLibrary, type LibraryBook, type LibraryItem,
+  addToLibrary, libraryItems, listened, onLibraryChange, syncLibrary, type LibraryBook, type LibraryItem,
 } from './library'
 import { currentId, isPlaying, mountPlayer, onPlayerChange, playItem } from './player'
 import { artwork, clock, el, iconButton, toast, type Child } from './ui'
@@ -123,6 +123,7 @@ function route() {
     document.title = 'Bibliothèque — GetBook'
     window.scrollTo(0, 0)
     renderLibrary()
+    refreshServerLibrary()
   } else {
     show(searchView, 'search')
     document.title = 'GetBook'
@@ -260,24 +261,65 @@ function progressBar(part: number): HTMLElement {
   return bar
 }
 
-// --- Bibliothèque ---
+// --- Bibliothèque (livres audio du serveur) ---
+let preparing: DownloadJob[] = [] // en préparation sur le serveur
+let libraryTimer = 0
+let libraryError = false
+
+async function refreshServerLibrary() {
+  clearTimeout(libraryTimer)
+  try {
+    const jobs = await listDownloads()
+    libraryError = false
+    preparing = jobs.filter((j) => j.status === 'queued' || j.status === 'running')
+    adoptServerJobs(jobs)
+    syncLibrary(jobs) // redessine la bibliothèque et l'accueil
+  } catch {
+    libraryError = true
+    if (!libraryView.hidden) renderLibrary()
+  }
+  // préparation en cours : avancement suivi tant que la bibliothèque est affichée
+  if (preparing.length && !libraryView.hidden) libraryTimer = window.setTimeout(refreshServerLibrary, 3000)
+}
+
+function preparingRow(job: DownloadJob): HTMLElement {
+  const p = job.progress ?? 0
+  const ring = el('span', { className: 'ring' })
+  ring.style.setProperty('--p', String(job.status === 'queued' ? 0 : p))
+  const step = job.status === 'queued' ? 'en attente…'
+    : `${job.phase === 'convert' ? 'conversion audio' : 'téléchargement'} ${Math.round(p * 100)} %`
+  return el('li', { className: 'track preparing' },
+    el('span', { className: 'track-n' }, ring),
+    artwork(job.book?.cover ?? null, job.book?.title ?? job.title ?? '?', 'track-art'),
+    el('div', { className: 'track-main' },
+      el('strong', {}, job.book?.title ?? job.title ?? 'Sans titre'),
+      el('small', {}, [job.book?.authors.join(', '), job.book ? job.title : job.uploader].filter(Boolean).join(' · '))),
+    el('span', { className: 'track-dur' }, ''),
+    el('div', { className: 'track-actions' }, el('small', { className: 'muted' }, step)))
+}
+
 function renderLibrary() {
   const items = libraryItems()
   const head = el('header', { className: 'page-head' },
     el('h1', {}, 'Bibliothèque'),
-    el('p', { className: 'status' }, items.length
-      ? `${items.length} livre(s) audio préparé(s) depuis cet appareil`
-      : ''))
+    el('p', { className: 'status' }, libraryError
+      ? 'Serveur injoignable : liste enregistrée sur cet appareil.'
+      : items.length ? `${items.length} livre(s) audio sur le serveur` : ''))
+  const prep = preparing.length
+    ? el('section', { className: 'shelf' }, el('h2', {}, 'En préparation'),
+      el('ol', { className: 'tracklist library' }, ...preparing.map(preparingRow)))
+    : null
+  const top = [head, prep].filter((n): n is HTMLElement => !!n)
   if (!items.length) {
     const go = el('a', { href: '/', className: 'button primary' }, 'Chercher un livre')
     go.setAttribute('data-link', '')
-    return libraryView.replaceChildren(head, el('div', { className: 'empty' },
+    return libraryView.replaceChildren(...top, el('div', { className: 'empty' },
       icon('headphones', 'icon empty-icon'),
       el('h2', {}, 'Rien à écouter pour l\'instant'),
-      el('p', {}, 'Sur la page d\'un livre, lancez une recherche « livre audio » puis préparez un MP3 : il apparaîtra ici, prêt à être écouté.'),
+      el('p', {}, 'Sur la page d\'un livre, lancez une recherche « livre audio » puis préparez le fichier audio : il apparaîtra ici, sur tous vos appareils.'),
       go))
   }
-  libraryView.replaceChildren(head, el('ol', { className: 'tracklist library' }, ...items.map(libraryRow)))
+  libraryView.replaceChildren(...top, el('ol', { className: 'tracklist library' }, ...items.map(libraryRow)))
 }
 
 function libraryRow(item: LibraryItem, n: number): HTMLElement {
@@ -288,11 +330,6 @@ function libraryRow(item: LibraryItem, n: number): HTMLElement {
   const save = el('a', { className: 'icon-btn', href: downloadFileUrl(item.id), download: item.filename, title: 'Enregistrer le fichier' },
     icon('save'))
   save.setAttribute('aria-label', 'Enregistrer le fichier')
-  const remove = iconButton(icon('trash'), 'Retirer de la bibliothèque')
-  remove.addEventListener('click', () => {
-    removeFromLibrary(item.id)
-    toast('Retiré de la bibliothèque')
-  })
   const part = listened(item)
   const chapters = item.tracks && item.tracks.length > 1 ? `${item.tracks.length} chapitres` : null
   const pos = item.position && !item.finished && (item.position.time > 0 || item.position.track > 0)
@@ -312,7 +349,7 @@ function libraryRow(item: LibraryItem, n: number): HTMLElement {
       el('div', { className: 'track-progress' }, progressBar(part),
         el('small', {}, item.finished ? 'terminé' : pos ? `reprise à ${pos}` : 'pas encore écouté'))),
     el('span', { className: 'track-dur' }, [chapters, item.size ? formatSize(item.size) : null].filter(Boolean).join(' · ')),
-    el('div', { className: 'track-actions' }, play, save, remove))
+    el('div', { className: 'track-actions' }, play, save))
 }
 
 function refreshListening() {
@@ -375,6 +412,27 @@ function setMedia(url: string, state: MediaState) {
   for (const slot of document.querySelectorAll<HTMLElement>('.dl')) {
     if (slot.dataset.url === url) drawMedia(slot, url)
   }
+  for (const dot of document.querySelectorAll<HTMLElement>('.dot')) {
+    if (dot.dataset.url === url) drawDot(dot, url)
+  }
+}
+
+// Téléchargements connus du serveur (préparés depuis n'importe quel appareil), par lien :
+// l'état de chaque résultat est connu sans avoir à cliquer
+const serverJobs = new Map<string, DownloadJob>()
+
+function adoptServerJobs(jobs: DownloadJob[]) {
+  serverJobs.clear()
+  for (const job of jobs) serverJobs.set(job.url, job)
+  for (const [url, state] of media) {
+    const job = serverJobs.get(url)
+    if (job && state.step !== 'job') follow(url, state.check, job)
+  }
+}
+
+function follow(url: string, check: MediaCheck | undefined, job: DownloadJob) {
+  setMedia(url, { step: 'job', check, job })
+  if (job.status === 'queued' || job.status === 'running') pollDownload(url, check, job)
 }
 
 function mediaSlot(url: string, book: Book | null): HTMLElement | null {
@@ -384,11 +442,51 @@ function mediaSlot(url: string, book: Book | null): HTMLElement | null {
   slot.dataset.url = url
   if (!media.has(url)) {
     media.set(url, { step: 'ready' })
+    const job = serverJobs.get(url)
+    if (job) follow(url, undefined, job)
     checkQueue.push(url)
     pumpChecks()
   }
   drawMedia(slot, url)
   return slot
+}
+
+// Pastille d'état à côté de chaque résultat téléchargeable
+type DotState = 'none' | 'queued' | 'download' | 'convert' | 'done' | 'error'
+const DOT_LABELS: Record<DotState, string> = {
+  none: 'Pas encore téléchargé', queued: 'En attente', download: 'Téléchargement en cours',
+  convert: 'Conversion en cours', done: 'Disponible', error: 'Échec du téléchargement',
+}
+
+function dotState(state: MediaState | undefined): DotState {
+  if (!state || state.step === 'ready') return 'none'
+  if (state.step === 'failed') return 'error'
+  const { job } = state
+  if (job.status === 'done') return 'done'
+  if (job.status === 'error') return 'error'
+  if (job.status === 'queued') return 'queued'
+  return job.phase === 'convert' ? 'convert' : 'download'
+}
+
+function drawDot(dot: HTMLElement, url: string) {
+  const s = dotState(media.get(url))
+  dot.className = `dot dot-${s}`
+  dot.title = DOT_LABELS[s]
+  dot.setAttribute('aria-label', DOT_LABELS[s])
+}
+
+function mediaDot(url: string): HTMLElement {
+  const dot = el('span', { className: 'dot' })
+  dot.dataset.url = url
+  dot.setAttribute('role', 'img')
+  drawDot(dot, url)
+  return dot
+}
+
+function dotLegend(): HTMLElement {
+  const states: DotState[] = ['none', 'download', 'convert', 'done']
+  return el('ul', { className: 'legend' }, ...states.map((s) =>
+    el('li', {}, el('span', { className: `dot dot-${s}` }), DOT_LABELS[s])))
 }
 
 /** Licence déclarée par la source, à côté du bouton (libre reconnue ou texte brut). */
@@ -416,14 +514,14 @@ function drawMedia(slot: HTMLElement, url: string) {
       icon(playing ? 'pause' : 'play'), playing ? 'Pause' : 'Écouter')
     play.addEventListener('click', () => playItem(listen(job, url)))
     const save = el('a', { className: 'icon-btn', href: downloadFileUrl(job.id), download: job.filename ?? '',
-      title: `Enregistrer le MP3${job.size ? ` (${formatSize(job.size)})` : ''}` }, icon('save'))
+      title: `Enregistrer le fichier audio${job.size ? ` (${formatSize(job.size)})` : ''}` }, icon('save'))
     save.setAttribute('aria-label', save.title)
     return slot.replaceChildren(el('div', { className: 'dl-row' }, play, save), ...keep(lic))
   }
   if (state.step === 'job') {
     const p = state.job.progress ?? 0
     const step = state.job.status === 'queued' ? 'en attente'
-      : state.job.phase === 'convert' ? 'conversion MP3' : 'téléchargement'
+      : state.job.phase === 'convert' ? 'conversion audio' : 'téléchargement'
     const ring = el('span', { className: 'ring' })
     ring.style.setProperty('--p', String(state.job.status === 'queued' ? 0 : p))
     return slot.replaceChildren(
@@ -431,17 +529,18 @@ function drawMedia(slot: HTMLElement, url: string) {
         el('small', {}, `${step}${state.job.status === 'running' ? ` ${Math.round(p * 100)} %` : '…'}`)),
       ...keep(lic))
   }
-  const btn = el('button', { type: 'button', className: 'pill' }, icon('download'), 'MP3')
-  btn.title = 'Préparer le MP3 sur le serveur'
+  const btn = el('button', { type: 'button', className: 'pill' }, icon('download'), 'Audio')
+  btn.title = 'Préparer le fichier audio (.m4a) sur le serveur'
   btn.addEventListener('click', () => requestDownload(url, state.check))
   slot.replaceChildren(el('div', { className: 'dl-row' }, btn), ...keep(lic, failed))
 }
 
 async function requestDownload(url: string, check?: MediaCheck) {
   try {
-    const job = await startDownload(url)
+    const job = await startDownload(url, mediaBook.get(url))
     setMedia(url, { step: 'job', check, job })
     if (job.status === 'done') listen(job, url)
+    serverJobs.set(url, job)
     pollDownload(url, check, job)
   } catch (err) {
     setMedia(url, { step: 'failed', check, error: err instanceof Error ? err.message : 'erreur' })
@@ -455,10 +554,11 @@ async function pollDownload(url: string, check: MediaCheck | undefined, job: Dow
     while (job.status === 'queued' || job.status === 'running') {
       await new Promise((r) => setTimeout(r, 1500))
       job = await downloadStatus(job.id)
+      serverJobs.set(url, job)
       setMedia(url, { step: 'job', check, job })
       if (job.status === 'done') {
         listen(job, url)
-        toast(`« ${job.title ?? 'MP3'} » est prêt : ajouté à la bibliothèque`)
+        toast(`« ${job.title ?? 'Le fichier audio'} » est prêt : ajouté à la bibliothèque`)
       }
     }
     if (job.status === 'error') setMedia(url, { step: 'failed', check, error: job.error ?? 'échec du téléchargement' })
@@ -481,9 +581,10 @@ function renderLinks(container: HTMLElement) {
   const results = data!.results
   const ran = data!.queries.filter((q) => q.count !== null).map((q) => q.query)
   const book = lastRender?.book ?? null
-  container.replaceChildren(
+  container.replaceChildren(...[
     el('header', { className: 'section-head' }, title,
       el('p', { className: 'status' }, (results.length ? `${results.length} résultat(s) · ` : 'Aucun résultat trouvé · ') + ran.join(' · '))),
+    results.some((r) => isMediaUrl(r.url)) ? dotLegend() : null,
     el('ol', { className: 'tracklist' }, ...results.map((r, n) => {
       const slot = mediaSlot(r.url, book)
       const open = el('a', { className: 'icon-btn', href: r.url, target: '_blank', rel: 'noopener noreferrer', title: 'Ouvrir le lien' },
@@ -492,13 +593,14 @@ function renderLinks(container: HTMLElement) {
       return el('li', { className: 'track' + (slot ? ' media' : '') },
         el('span', { className: 'track-n' }, String(n + 1)),
         el('div', { className: 'track-main' },
-          el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer', className: 'track-title' }, r.title),
+          el('div', { className: 'track-head' }, slot ? mediaDot(r.url) : null,
+            el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer', className: 'track-title' }, r.title)),
           el('small', {}, r.domain, r.duration ? el('span', { className: 'only-narrow' }, ` · ${formatDuration(r.duration)}`) : ''),
           r.content && el('p', { className: 'track-desc' }, r.content)),
         el('span', { className: 'track-dur' }, r.duration ? formatDuration(r.duration) : ''),
         el('div', { className: 'track-actions' }, slot, open))
     })),
-  )
+  ].filter((n): n is HTMLElement => !!n))
 }
 
 async function loadLinks(book: Book, kind: LinkKind) {
@@ -510,6 +612,7 @@ async function loadLinks(book: Book, kind: LinkKind) {
     const data = await getLinks(bookKey(book), kind.key, state.lang || 'fr')
     if (currentKey !== key || linksState !== state0) return
     linksState = { kind, status: 'done', data }
+    refreshServerLibrary() // états des résultats déjà préparés sur le serveur
   } catch (err) {
     if (currentKey !== key || linksState !== state0) return
     const msg = err instanceof ApiError && err.status === 503
@@ -633,3 +736,4 @@ async function showBook(key: string) {
 }
 
 route()
+refreshServerLibrary() // « Reprendre l'écoute » de l'accueil inclut les livres du serveur
