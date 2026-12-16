@@ -81,6 +81,11 @@ export function recallBook(key: string): Book | undefined {
   return readStore()[key]
 }
 
+/** Derniers livres consultés, du plus récent au plus ancien. */
+export function recentBooks(limit = 12): Book[] {
+  return Object.values(readStore()).reverse().slice(0, limit)
+}
+
 // --- Liens web (ebook, livre audio…) via SearXNG, types configurés dans /admin ---
 export interface LinkKind {
   key: string
@@ -144,7 +149,7 @@ export function formatDuration(minutes: number): string {
   return h ? `${h} h ${String(m).padStart(2, '0')}` : `${m} min`
 }
 
-// ---------- Téléchargement des liens sous licence libre (yt-dlp côté serveur) ----------
+// ---------- Téléchargement des liens vidéo / audio (yt-dlp côté serveur) ----------
 const MEDIA_HOSTS = ['youtube.com', 'youtu.be', 'dailymotion.com', 'dai.ly', 'vimeo.com', 'soundcloud.com', 'archive.org']
 
 export function isMediaUrl(url: string): boolean {
@@ -160,6 +165,7 @@ export interface MediaCheck {
   url: string
   allowed: boolean
   license: string | null
+  license_key: string | null
   title: string | null
   uploader: string | null
   reason: string | null
@@ -173,6 +179,7 @@ export interface DownloadJob {
   license: string | null
   uploader: string | null
   progress: number | null
+  phase: 'download' | 'convert' | null
   filename: string | null
   size: number | null
   error: string | null
@@ -199,6 +206,21 @@ export function downloadStatus(id: string): Promise<DownloadJob> {
 
 export function downloadFileUrl(id: string): string {
   return `${API_URL}/api/downloads/${id}/file`
+}
+
+/** Pistes écoutables d'un téléchargement terminé (un livre en chapitres : une par chapitre). */
+export interface Track {
+  index: number
+  name: string
+  size: number
+}
+
+export function downloadTracks(id: string): Promise<Track[]> {
+  return get(`/api/downloads/${id}/tracks`)
+}
+
+export function trackUrl(id: string, index: number): string {
+  return `${API_URL}/api/downloads/${id}/tracks/${index}`
 }
 
 export function formatSize(bytes: number): string {

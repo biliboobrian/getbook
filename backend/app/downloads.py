@@ -1,14 +1,16 @@
-"""Téléchargement (yt-dlp) des liens web dont la licence l'autorise : Creative Commons
-ou domaine public, déclarés par la source (YouTube, Dailymotion, Vimeo, SoundCloud,
-archive.org / LibriVox). Le fichier est préparé sur le serveur dans la meilleure qualité
-audio disponible, puis proposé au téléchargement dans l'app.
+"""Téléchargement (yt-dlp) des liens web des sites pris en charge (YouTube, Dailymotion,
+Vimeo, SoundCloud, archive.org / LibriVox). Le fichier est préparé sur le serveur à partir
+de la meilleure piste audio disponible, converti en MP3 (lisible partout) avec ffmpeg, puis
+proposé au téléchargement dans l'app.
 
-Seuls ces sites sont acceptés (pas d'URL arbitraire) et un lien sans licence libre est
-refusé, au contrôle comme au téléchargement."""
+La licence déclarée par la source n'est pas une condition : elle est affichée à côté du
+bouton (voir licenses.py). Seuls ces sites sont acceptés (pas d'URL arbitraire)."""
 import asyncio
 import hashlib
 import logging
 import shutil
+import struct
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -18,22 +20,25 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel
 
 from .db import Database
+from .licenses import DEFAULT_POLICY, LicensePolicy, SeenLicense
 
 log = logging.getLogger("getbook.downloads")
 
 MEDIA_HOSTS = ("youtube.com", "youtu.be", "dailymotion.com", "dai.ly", "vimeo.com",
                "soundcloud.com", "archive.org")
-# Licence déclarée par la source (yt-dlp « license ») qui autorise la copie
-FREE_LICENSE_MARKERS = ("creative commons", "creativecommons.org", "cc-by", "cc by", "cc0",
-                        "public domain", "publicdomain", "domaine public", "no-rights-reserved")
+POLICY_KEY = "licenses"  # réglage de l'administration (app_settings)
 CHECK_TTL = 7 * 24 * 3600
 CHECK_ERROR_TTL = 15 * 60
 MAX_ENTRIES = 300  # chapitres d'un livre audio (archive.org)
+AUDIO_FORMAT = "mp3"  # format livré ; un fichier préparé dans un autre format est refait
+MP3_KBPS = 128  # débit constant, suffisant pour la voix (livres audio)
+MP3_BYTES_PER_SEC = MP3_KBPS * 1000 / 8  # sert à estimer l'avancement de la conversion
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS media_checks (
+DROP TABLE IF EXISTS media_checks;     -- remplacée par media_probes (verdict recalculé)
+CREATE TABLE IF NOT EXISTS media_probes (
     url        TEXT PRIMARY KEY,
-    data       TEXT NOT NULL,          -- MediaCheck (JSON)
+    data       TEXT NOT NULL,          -- Probe (JSON) : licence brute déclarée par la source
     expires_at REAL NOT NULL
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS downloads (
@@ -48,9 +53,20 @@ class MediaCheck(BaseModel):
     url: str
     allowed: bool
     license: str | None = None
+    license_key: str | None = None  # licence libre reconnue (clé de licenses.py), pour l'affichage
     title: str | None = None
     uploader: str | None = None
     reason: str | None = None  # pourquoi le téléchargement n'est pas proposé
+
+
+class Probe(BaseModel):
+    """Ce que yt-dlp a trouvé sur le lien ; le verdict en est déduit selon les licences acceptées."""
+    error: bool = False
+    license: str | None = None
+    title: str | None = None
+    uploader: str | None = None
+    playlist: bool = False
+    extractor: str | None = None
 
 
 class DownloadJob(BaseModel):
@@ -60,10 +76,34 @@ class DownloadJob(BaseModel):
     title: str | None = None
     license: str | None = None
     uploader: str | None = None
-    progress: float | None = None  # 0..1
+    progress: float | None = None  # 0..1, de l'étape en cours
+    phase: Literal["download", "convert"] | None = None  # étape en cours (status running)
     filename: str | None = None
     size: int | None = None
+    format: str | None = None  # format audio livré (AUDIO_FORMAT au moment de la préparation)
     error: str | None = None
+
+
+class Track(BaseModel):
+    """Piste écoutable dans l'app : le fichier lui-même, ou un chapitre de l'archive."""
+    index: int
+    name: str
+    size: int
+
+
+def zip_tracks(archive: Path) -> list[tuple[str, int, int]]:
+    """Chapitres audio d'une archive non compressée : (nom, position des octets, taille).
+    Chaque chapitre est lisible directement dans l'archive, sans l'extraire."""
+    out = []
+    with zipfile.ZipFile(archive) as z, archive.open("rb") as f:
+        for info in z.infolist():
+            if info.compress_type != zipfile.ZIP_STORED or Path(info.filename).suffix.lower() not in AUDIO_TYPES:
+                continue
+            f.seek(info.header_offset)
+            header = f.read(30)
+            name_len, extra_len = struct.unpack("<HH", header[26:30])
+            out.append((info.filename, info.header_offset + 30 + name_len + extra_len, info.file_size))
+    return out
 
 
 def host(url: str) -> str:
@@ -74,11 +114,6 @@ def is_media_url(url: str) -> bool:
     parts = urlsplit(url)
     h = host(url)
     return parts.scheme in ("http", "https") and any(h == d or h.endswith("." + d) for d in MEDIA_HOSTS)
-
-
-def is_free(license: str | None) -> bool:
-    s = (license or "").lower()
-    return any(m in s for m in FREE_LICENSE_MARKERS)
 
 
 def job_id(url: str) -> str:
@@ -112,31 +147,73 @@ def probe(url: str, cache_dir: Path) -> dict[str, Any]:
 
 
 def fetch(url: str, target: Path, cache_dir: Path, max_bytes: int, on_progress) -> None:
-    """Télécharge la meilleure piste audio (ou le fichier de chaque chapitre) dans target."""
+    """Télécharge la meilleure piste audio (ou le fichier de chaque chapitre) dans target,
+    puis la convertit en MP3 ; un fichier déjà en MP3 est gardé tel quel."""
     import yt_dlp
+
+    def report(info: dict, part: float, phase: str) -> None:
+        n, count = info.get("playlist_index"), info.get("n_entries")
+        on_progress(((n - 1) + part) / count if n and count else part, phase)
 
     def hook(d: dict) -> None:
         if d.get("status") == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate")
-            part = d["downloaded_bytes"] / total if total else None
-            info = d.get("info_dict") or {}
-            n, count = info.get("playlist_index"), info.get("n_entries")
-            if n and count and part is not None:
-                on_progress(((n - 1) + part) / count)
-            elif part is not None:
-                on_progress(part)
+            if total:
+                report(d.get("info_dict") or {}, d["downloaded_bytes"] / total, "download")
+
+    # conversion MP3 : ffmpeg ne donne pas d'avancement à yt-dlp ; il est estimé d'après la
+    # taille du MP3 en cours d'écriture et la durée du contenu
+    watcher: dict[str, Any] = {}
+
+    def watch(info: dict, out: Path, expected: float, stop: threading.Event) -> None:
+        while not stop.wait(1.0):
+            try:
+                size = out.stat().st_size
+            except OSError:
+                continue
+            report(info, min(size / expected, 0.99), "convert")
+
+    def pp_hook(d: dict) -> None:
+        if d.get("postprocessor") != "ExtractAudio":
+            return
+        info = d.get("info_dict") or {}
+        if d.get("status") == "started":
+            report(info, 0.0, "convert")
+            source, duration = info.get("filepath"), info.get("duration")
+            if source and duration:
+                stop = threading.Event()
+                out = Path(source).with_suffix("." + AUDIO_FORMAT)
+                t = threading.Thread(target=watch, args=(info, out, duration * MP3_BYTES_PER_SEC, stop), daemon=True)
+                watcher.update(stop=stop, thread=t)
+                t.start()
+        elif d.get("status") == "finished":
+            if watcher:
+                watcher["stop"].set()
+                watcher["thread"].join()
+                watcher.clear()
+            report(info, 1.0, "convert")
 
     opts = _base_options(cache_dir) | {
-        "format": "bestaudio/best",  # meilleure qualité audio disponible, sans réencodage
+        # un MP3 fourni par la source (LibriVox) évite un réencodage ; sinon la meilleure piste
+        "format": "bestaudio[ext=mp3]/bestaudio/best",
+        "postprocessors": [
+            {"key": "FFmpegExtractAudio", "preferredcodec": AUDIO_FORMAT, "preferredquality": str(MP3_KBPS)},
+            {"key": "FFmpegMetadata"},  # titre, auteur… lisibles par les lecteurs audio
+        ],
         "outtmpl": str(target / "%(playlist_index&{:03d} - |)s%(title).120B.%(ext)s"),
         "windowsfilenames": False,
         "max_filesize": max_bytes,
         "playlistend": MAX_ENTRIES,
         "progress_hooks": [hook],
+        "postprocessor_hooks": [pp_hook],
         "retries": 5, "fragment_retries": 5,
     }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        ydl.download([url])
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([url])
+    finally:
+        if watcher:
+            watcher["stop"].set()
 
 
 AUDIO_TYPES = {".webm": "audio/webm", ".m4a": "audio/mp4", ".mp4": "audio/mp4", ".opus": "audio/ogg",
@@ -167,6 +244,8 @@ class Downloader:
         self.slots = asyncio.Semaphore(concurrent)
         self.check_locks: dict[str, asyncio.Lock] = {}
         db.conn.executescript(SCHEMA)
+        saved = db.get_setting(POLICY_KEY)
+        self.policy = LicensePolicy.model_validate_json(saved) if saved else DEFAULT_POLICY
         # téléchargements interrompus par un redémarrage
         for row in db.conn.execute("SELECT data FROM downloads").fetchall():
             job = DownloadJob.model_validate_json(row[0])
@@ -197,34 +276,57 @@ class Downloader:
         return job
 
     # --- licence ---
+    async def set_policy(self, policy: LicensePolicy) -> None:
+        await self.db.run(self.db.save_setting, POLICY_KEY, policy.model_dump_json())
+        self.policy = policy
+
+    def verdict(self, url: str, probe_: Probe) -> MediaCheck:
+        if probe_.error:
+            return MediaCheck(url=url, allowed=False, reason="contenu inaccessible")
+        if probe_.playlist and probe_.extractor != "ArchiveOrg":
+            allowed, reason = False, "liste de lecture non prise en charge"
+        else:
+            allowed, reason = self.policy.verdict(probe_.license)
+        return MediaCheck(url=url, allowed=allowed, license=probe_.license,
+                          license_key=self.policy.classify(probe_.license),
+                          title=probe_.title, uploader=probe_.uploader, reason=reason)
+
     async def check(self, url: str) -> MediaCheck:
         if not is_media_url(url):
             return MediaCheck(url=url, allowed=False, reason="site non pris en charge")
         lock = self.check_locks.setdefault(url, asyncio.Lock())
         async with lock:
             row = await self.db.run(lambda: self.db.conn.execute(
-                "SELECT data, expires_at FROM media_checks WHERE url = ?", (url,)).fetchone())
+                "SELECT data, expires_at FROM media_probes WHERE url = ?", (url,)).fetchone())
             if row and row[1] > time.time():
-                return MediaCheck.model_validate_json(row[0])
+                return self.verdict(url, Probe.model_validate_json(row[0]))
             ttl = CHECK_TTL
             try:
-                meta = await asyncio.to_thread(probe, url, self.cache_dir)
+                found = Probe(**await asyncio.to_thread(probe, url, self.cache_dir))
             except Exception as exc:  # vidéo supprimée, site en panne…
                 log.info("Contrôle %s : %r", url, exc)
-                result = MediaCheck(url=url, allowed=False, reason="contenu inaccessible")
-                ttl = CHECK_ERROR_TTL
-            else:
-                free = is_free(meta["license"])
-                if meta["playlist"] and meta["extractor"] != "ArchiveOrg":
-                    free, reason = False, "liste de lecture non prise en charge"
-                else:
-                    reason = None if free else "pas de licence libre (Creative Commons / domaine public)"
-                result = MediaCheck(url=url, allowed=free, license=meta["license"], title=meta["title"],
-                                    uploader=meta["uploader"], reason=reason)
+                found, ttl = Probe(error=True), CHECK_ERROR_TTL
             await self.db.run(lambda: self.db.conn.execute(
-                "INSERT OR REPLACE INTO media_checks (url, data, expires_at) VALUES (?, ?, ?)",
-                (url, result.model_dump_json(), time.time() + ttl)))
-            return result
+                "INSERT OR REPLACE INTO media_probes (url, data, expires_at) VALUES (?, ?, ?)",
+                (url, found.model_dump_json(), time.time() + ttl)))
+            return self.verdict(url, found)
+
+    async def seen_licenses(self) -> list[SeenLicense]:
+        """Licences déclarées par les liens contrôlés, avec le verdict actuel."""
+        rows = await self.db.run(lambda: self.db.conn.execute("SELECT url, data FROM media_probes").fetchall())
+        groups: dict[str | None, SeenLicense] = {}
+        for url, data in rows:
+            found = Probe.model_validate_json(data)
+            if found.error:
+                continue
+            name = (found.license or "").strip() or None
+            if name not in groups:
+                allowed, reason = self.policy.verdict(name)
+                groups[name] = SeenLicense(license=name, count=0, key=self.policy.classify(name),
+                                           allowed=allowed, reason=reason, example=url)
+            groups[name].count += 1
+        order = [r.key for r in self.policy.rules]
+        return sorted(groups.values(), key=lambda g: (g.key is None, order.index(g.key) if g.key else 0, -g.count))
 
     # --- téléchargement ---
     async def start(self, url: str) -> DownloadJob:
@@ -233,7 +335,7 @@ class Downloader:
             raise PermissionError(check.reason or "téléchargement non autorisé")
         jid = job_id(url)
         job = await self.get(jid)
-        if job and job.status in ("queued", "running", "done"):
+        if job and (job.status in ("queued", "running") or (job.status == "done" and job.format == AUDIO_FORMAT)):
             await self.db.run(lambda: self.db.conn.execute(
                 "UPDATE downloads SET accessed_at = ? WHERE id = ?", (time.time(), jid)))
             return job
@@ -249,12 +351,13 @@ class Downloader:
         target = self.dir / job.id
         try:
             async with self.slots:
-                job.status, job.progress = "running", 0.0
+                job.status, job.progress, job.phase = "running", 0.0, "download"
                 await self._save(job)
                 shutil.rmtree(target, ignore_errors=True)
                 target.mkdir(parents=True)
 
-                def progress(p: float) -> None:
+                def progress(p: float, phase: str = "download") -> None:
+                    job.phase = phase
                     job.progress = round(min(max(p, 0.0), 1.0), 3)
                 await asyncio.to_thread(fetch, job.url, target, self.cache_dir, self.max_bytes, progress)
                 files = sorted(p for p in target.iterdir() if p.is_file() and not p.name.endswith(".part"))
@@ -265,8 +368,8 @@ class Downloader:
                 else:  # livre en chapitres : une archive, sans recompression
                     final = target / f"{_safe_name(job.title or job.id)}.zip"
                     await asyncio.to_thread(_zip, files, final)
-                job.filename, job.size = final.name, final.stat().st_size
-                job.status, job.progress = "done", 1.0
+                job.filename, job.size, job.format = final.name, final.stat().st_size, AUDIO_FORMAT
+                job.status, job.progress, job.phase = "done", 1.0, None
         except Exception as exc:
             log.warning("Téléchargement %s : %r", job.url, exc)
             shutil.rmtree(target, ignore_errors=True)
@@ -280,6 +383,12 @@ class Downloader:
     def file(self, job: DownloadJob) -> Path | None:
         path = self.dir / job.id / (job.filename or "")
         return path if job.status == "done" and job.filename and path.is_file() else None
+
+    def tracks(self, path: Path) -> list[tuple[str, int, int]]:
+        """Pistes du fichier préparé : lui-même, ou les chapitres de l'archive."""
+        if path.suffix.lower() == ".zip":
+            return zip_tracks(path)
+        return [(path.name, 0, path.stat().st_size)]
 
     async def touch(self, jid: str) -> None:
         await self.db.run(lambda: self.db.conn.execute(

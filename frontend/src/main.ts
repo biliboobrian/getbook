@@ -3,15 +3,23 @@ import { registerSW } from 'virtual:pwa-register'
 import {
   checkMedia, downloadFileUrl, downloadStatus, formatDuration, formatSize, isMediaUrl, shortLicense,
   startDownload, type DownloadJob, type MediaCheck,
-  ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getLinks, recallBook, rememberBook,
+  ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getLinks, recallBook, recentBooks, rememberBook,
   searchBooks, type Book, type LinkKind, type WebLinks,
 } from './api'
+import { icon, type IconName } from './icons'
+import {
+  addToLibrary, libraryItems, listened, onLibraryChange, removeFromLibrary, type LibraryBook, type LibraryItem,
+} from './library'
+import { currentId, isPlaying, mountPlayer, onPlayerChange, playItem } from './player'
+import { artwork, clock, el, iconButton, toast, type Child } from './ui'
 
 registerSW({ immediate: true })
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector<T>(sel)!
 const searchView = $<HTMLElement>('#search-view')
 const bookView = $<HTMLElement>('#book-view')
+const libraryView = $<HTMLElement>('#library-view')
+const home = $<HTMLElement>('#home')
 const form = $<HTMLFormElement>('#search-form')
 const input = $<HTMLInputElement>('#q')
 const lang = $<HTMLSelectElement>('#lang')
@@ -26,6 +34,12 @@ const SOURCE_NAMES: Record<string, string> = {
   openlibrary: 'Open Library', wikipedia: 'Wikipédia',
 }
 const LANG_NAMES: Record<string, string> = { fr: 'Français', en: 'Anglais', de: 'Allemand', es: 'Espagnol', it: 'Italien', pt: 'Portugais' }
+
+// Icônes déclarées dans le HTML (<span data-icon="…">)
+for (const span of document.querySelectorAll<HTMLElement>('[data-icon]')) {
+  span.replaceWith(icon(span.dataset.icon as IconName))
+}
+mountPlayer(document.body)
 
 // --- Installation PWA ---
 let deferredPrompt: (Event & { prompt: () => Promise<void> }) | null = null
@@ -48,28 +62,23 @@ window.addEventListener('online', updateOnline)
 window.addEventListener('offline', updateOnline)
 updateOnline()
 
-// --- Helpers DOM ---
-type Child = Node | string | null | undefined | false
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K, props: Partial<HTMLElementTagNameMap[K]> = {}, ...children: Child[]
-): HTMLElementTagNameMap[K] {
-  const node = Object.assign(document.createElement(tag), props)
-  node.append(...children.filter((c): c is Node | string => !!c))
-  return node
+function cover(book: Book, big = false): HTMLElement {
+  const src = big ? book.cover_url ?? book.thumbnail_url : book.thumbnail_url ?? book.cover_url
+  const img = artwork(src, book.title, big ? 'cover big' : 'cover', big)
+  if (big && img instanceof HTMLImageElement && book.thumbnail_url && src !== book.thumbnail_url) {
+    // grande image indisponible : on tente la vignette, sinon un visuel par défaut
+    const fallback = img.onerror
+    img.onerror = (ev) => {
+      if (img.src !== new URL(book.thumbnail_url!, location.href).href) img.src = book.thumbnail_url!
+      else (fallback as (e: Event | string) => void)?.(ev)
+    }
+  }
+  img.setAttribute('alt', big ? `Jaquette de ${book.title}` : '')
+  return img
 }
 
-function cover(book: Book, big = false): HTMLElement {
-  const placeholder = () => el('div', { className: 'cover placeholder' }, book.title.slice(0, 1))
-  const src = big ? book.cover_url ?? book.thumbnail_url : book.thumbnail_url ?? book.cover_url
-  if (!src) return placeholder()
-  const img = el('img', { className: 'cover', src, alt: `Jaquette de ${book.title}`, loading: big ? 'eager' : 'lazy' })
-  img.referrerPolicy = 'no-referrer'
-  img.onerror = () => {
-    // grande image indisponible : on tente la vignette, sinon un visuel par défaut
-    if (big && book.thumbnail_url && img.src !== book.thumbnail_url) img.src = book.thumbnail_url
-    else img.replaceWith(placeholder())
-  }
-  return img
+function libraryBook(book: Book): LibraryBook {
+  return { key: bookKey(book), title: book.title, authors: book.authors, cover: book.cover_url ?? book.thumbnail_url }
 }
 
 // --- Navigation (adresses /livre/… partageables, bouton retour) ---
@@ -82,20 +91,40 @@ document.addEventListener('click', (e) => {
   const a = (e.target as HTMLElement).closest<HTMLAnchorElement>('a[data-link]')
   if (!a || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return
   e.preventDefault()
-  navigate(a.getAttribute('href')!)
+  const href = a.getAttribute('href')!
+  if (href === location.pathname + location.search) return window.scrollTo({ top: 0, behavior: 'smooth' })
+  if (href === '/' && state.q) {
+    // « Rechercher » : revient aux derniers résultats
+    const url = new URL('/', location.origin)
+    url.searchParams.set('q', state.q)
+    url.searchParams.set('lang', state.lang)
+    return navigate(url.pathname + url.search)
+  }
+  navigate(href)
 })
 window.addEventListener('popstate', route)
+
+function show(view: HTMLElement, nav: 'search' | 'library' | null) {
+  for (const v of [searchView, bookView, libraryView]) v.hidden = v !== view
+  for (const a of document.querySelectorAll<HTMLElement>('[data-nav]')) {
+    if (a.dataset.nav === nav) a.setAttribute('aria-current', 'page')
+    else a.removeAttribute('aria-current')
+  }
+}
 
 function route() {
   const match = location.pathname.match(/^\/livre\/([^/]+)\/?$/)
   if (match) {
-    searchView.hidden = true
-    bookView.hidden = false
+    show(bookView, null)
     window.scrollTo(0, 0)
     showBook(decodeURIComponent(match[1]))
+  } else if (/^\/bibliotheque\/?$/.test(location.pathname)) {
+    show(libraryView, 'library')
+    document.title = 'Bibliothèque — GetBook'
+    window.scrollTo(0, 0)
+    renderLibrary()
   } else {
-    bookView.hidden = true
-    searchView.hidden = false
+    show(searchView, 'search')
     document.title = 'GetBook'
     const params = new URLSearchParams(location.search)
     const q = params.get('q')
@@ -105,6 +134,7 @@ function route() {
       lang.value = l
       startSearch(q, l, false)
     }
+    renderHome()
     if (state.scroll) requestAnimationFrame(() => window.scrollTo(0, state.scroll))
   }
 }
@@ -112,29 +142,33 @@ function route() {
 // --- Recherche ---
 let state = { q: '', lang: 'fr', page: 1, books: [] as Book[], scroll: 0 }
 
+function openBook(book: Book, a: HTMLAnchorElement, e: MouseEvent) {
+  if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return // nouvel onglet : laisser faire
+  e.preventDefault()
+  e.stopPropagation()
+  rememberBook(book)
+  state.scroll = window.scrollY
+  navigate(a.getAttribute('href')!, { fromSearch: !searchView.hidden && !!state.q })
+}
+
 function card(book: Book): HTMLLIElement {
   const a = el('a', { className: 'card', href: `/livre/${encodeURIComponent(bookKey(book))}` },
-    cover(book),
+    el('div', { className: 'card-art' }, cover(book), el('span', { className: 'card-fab' }, icon('headphones'))),
     el('strong', { className: 'title' }, book.title),
     el('span', { className: 'meta' }, book.authors.join(', ') || 'Auteur inconnu'),
-    el('span', { className: 'meta' }, [book.publisher, book.published_date].filter(Boolean).join(' · ')),
+    el('span', { className: 'meta dim' }, [book.publisher, book.published_date?.slice(0, 4)].filter(Boolean).join(' · ')),
   )
-  a.addEventListener('click', (e) => {
-    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return // nouvel onglet : laisser faire
-    e.preventDefault()
-    rememberBook(book)
-    state.scroll = window.scrollY
-    navigate(a.getAttribute('href')!, { fromSearch: true })
-  })
+  a.addEventListener('click', (e) => openBook(book, a, e))
   return el('li', {}, a)
 }
 
 async function runSearch(append = false) {
   status.textContent = 'Recherche…'
   more.hidden = true
-  if (!append) list.replaceChildren()
+  if (!append) list.replaceChildren(...Array.from({ length: 12 }, () => el('li', { className: 'skeleton' })))
   try {
     const data = await searchBooks(state.q, state.lang, state.page)
+    if (!append) list.replaceChildren()
     const known = new Set(state.books.map((b) => b.id))
     const fresh = data.books.filter((b) => !known.has(b.id))
     state.books.push(...fresh)
@@ -144,6 +178,7 @@ async function runSearch(append = false) {
       : 'Aucun livre trouvé'
     more.hidden = fresh.length === 0 || state.page >= 20
   } catch (err) {
+    if (!append) list.replaceChildren()
     status.textContent = err instanceof Error ? err.message : 'Erreur inconnue'
   }
 }
@@ -156,18 +191,137 @@ function startSearch(q: string, l: string, updateUrl = true) {
     url.searchParams.set('lang', l)
     history.replaceState(null, '', url)
   }
+  renderHome()
   runSearch()
 }
 
 form.addEventListener('submit', (e) => {
   e.preventDefault()
   const q = input.value.trim()
-  if (q) startSearch(q, lang.value)
+  if (q) {
+    input.blur() // mobile : referme le clavier
+    startSearch(q, lang.value)
+  }
 })
 more.addEventListener('click', () => {
   state.page++
   runSearch(true)
 })
+
+// --- Accueil : reprendre l'écoute, livres consultés ---
+function shelf(title: string, items: HTMLElement[], action?: HTMLElement): HTMLElement | null {
+  if (!items.length) return null
+  return el('section', { className: 'shelf' },
+    el('header', {}, el('h2', {}, title), action),
+    el('ul', { className: 'shelf-row' }, ...items.map((i) => el('li', {}, i))))
+}
+
+function resumeCard(item: LibraryItem): HTMLElement {
+  const b = el('button', { type: 'button', className: 'resume' + (currentId() === item.id ? ' current' : '') },
+    artwork(item.book?.cover ?? null, item.book?.title ?? item.title, 'resume-art'),
+    el('span', { className: 'resume-text' },
+      el('strong', {}, item.book?.title ?? item.title),
+      el('small', {}, item.book?.authors.join(', ') || item.uploader || ''),
+      progressBar(listened(item))),
+    el('span', { className: 'resume-play' }, icon(currentId() === item.id && isPlaying() ? 'pause' : 'play')))
+  b.addEventListener('click', () => playItem(item))
+  return b
+}
+
+function renderHome() {
+  if (state.q) return home.replaceChildren()
+  const listening = libraryItems().filter((i) => !i.finished).slice(0, 6)
+  const recent = recentBooks(18)
+  const seeAll = el('a', { href: '/bibliotheque', className: 'see-all' }, 'Tout afficher')
+  seeAll.setAttribute('data-link', '')
+  home.replaceChildren(...[
+    el('div', { className: 'welcome' },
+      el('h1', {}, greeting()),
+      el('p', {}, 'Cherchez un livre pour voir sa fiche, puis trouvez et écoutez sa version audio.')),
+    listening.length ? el('section', { className: 'shelf' },
+      el('header', {}, el('h2', {}, 'Reprendre l\'écoute'), seeAll),
+      el('div', { className: 'resume-grid' }, ...listening.map(resumeCard))) : null,
+    shelf('Consultés récemment', recent.map((b) => card(b).firstElementChild as HTMLElement)),
+  ].filter((n): n is HTMLElement => !!n))
+}
+
+function greeting(): string {
+  const h = new Date().getHours()
+  return h < 5 ? 'Bonne nuit' : h < 18 ? 'Bonjour' : 'Bonsoir'
+}
+
+function progressBar(part: number): HTMLElement {
+  const bar = el('span', { className: 'progress' }, el('span'))
+  ;(bar.firstElementChild as HTMLElement).style.width = `${Math.round(part * 100)}%`
+  bar.setAttribute('role', 'progressbar')
+  bar.setAttribute('aria-valuenow', String(Math.round(part * 100)))
+  bar.setAttribute('aria-valuemin', '0')
+  bar.setAttribute('aria-valuemax', '100')
+  return bar
+}
+
+// --- Bibliothèque ---
+function renderLibrary() {
+  const items = libraryItems()
+  const head = el('header', { className: 'page-head' },
+    el('h1', {}, 'Bibliothèque'),
+    el('p', { className: 'status' }, items.length
+      ? `${items.length} livre(s) audio préparé(s) depuis cet appareil`
+      : ''))
+  if (!items.length) {
+    const go = el('a', { href: '/', className: 'button primary' }, 'Chercher un livre')
+    go.setAttribute('data-link', '')
+    return libraryView.replaceChildren(head, el('div', { className: 'empty' },
+      icon('headphones', 'icon empty-icon'),
+      el('h2', {}, 'Rien à écouter pour l\'instant'),
+      el('p', {}, 'Sur la page d\'un livre, lancez une recherche « livre audio » puis préparez un MP3 : il apparaîtra ici, prêt à être écouté.'),
+      go))
+  }
+  libraryView.replaceChildren(head, el('ol', { className: 'tracklist library' }, ...items.map(libraryRow)))
+}
+
+function libraryRow(item: LibraryItem, n: number): HTMLElement {
+  const current = currentId() === item.id
+  const playing = current && isPlaying()
+  const play = iconButton(icon(playing ? 'pause' : 'play'), playing ? 'Pause' : 'Écouter', 'icon-btn round accent')
+  play.addEventListener('click', () => playItem(item))
+  const save = el('a', { className: 'icon-btn', href: downloadFileUrl(item.id), download: item.filename, title: 'Enregistrer le fichier' },
+    icon('save'))
+  save.setAttribute('aria-label', 'Enregistrer le fichier')
+  const remove = iconButton(icon('trash'), 'Retirer de la bibliothèque')
+  remove.addEventListener('click', () => {
+    removeFromLibrary(item.id)
+    toast('Retiré de la bibliothèque')
+  })
+  const part = listened(item)
+  const chapters = item.tracks && item.tracks.length > 1 ? `${item.tracks.length} chapitres` : null
+  const pos = item.position && !item.finished && (item.position.time > 0 || item.position.track > 0)
+    ? (item.tracks && item.tracks.length > 1 ? `chapitre ${item.position.track + 1} · ` : '') + clock(item.position.time)
+    : null
+  const title = el('strong', {}, item.book?.title ?? item.title)
+  const titleLink = item.book
+    ? el('a', { href: `/livre/${encodeURIComponent(item.book.key)}`, className: 'plain' }, title)
+    : title
+  if (titleLink instanceof HTMLAnchorElement) titleLink.setAttribute('data-link', '')
+  return el('li', { className: 'track' + (current ? ' current' : '') },
+    el('span', { className: 'track-n' }, current ? icon(playing ? 'volume' : 'pause', 'icon eq') : String(n + 1)),
+    artwork(item.book?.cover ?? null, item.book?.title ?? item.title, 'track-art'),
+    el('div', { className: 'track-main' },
+      titleLink,
+      el('small', {}, [item.book?.authors.join(', '), item.book ? item.title : item.uploader].filter(Boolean).join(' · ')),
+      el('div', { className: 'track-progress' }, progressBar(part),
+        el('small', {}, item.finished ? 'terminé' : pos ? `reprise à ${pos}` : 'pas encore écouté'))),
+    el('span', { className: 'track-dur' }, [chapters, item.size ? formatSize(item.size) : null].filter(Boolean).join(' · ')),
+    el('div', { className: 'track-actions' }, play, save, remove))
+}
+
+function refreshListening() {
+  if (!libraryView.hidden) renderLibrary()
+  if (!searchView.hidden && !state.q) renderHome()
+  for (const slot of document.querySelectorAll<HTMLElement>('.dl')) drawMedia(slot, slot.dataset.url!)
+}
+onLibraryChange(refreshListening)
+onPlayerChange(refreshListening)
 
 // --- Page livre ---
 let currentKey = ''
@@ -189,16 +343,17 @@ fetchLinkKinds()
   })
   .catch(() => {})
 
-// --- Téléchargement (licence libre) à côté des liens ---
+// --- Téléchargement (yt-dlp) à côté des liens ---
+// Le bouton est proposé pour tous les liens des sites pris en charge, sans condition de licence :
+// le contrôle ne sert qu'à afficher la licence déclarée par la source.
 type MediaState =
-  | { step: 'checking' }
-  | { step: 'none'; reason: string | null }
-  | { step: 'ready'; check: MediaCheck }
-  | { step: 'job'; check: MediaCheck; job: DownloadJob }
-  | { step: 'failed'; check: MediaCheck; error: string }
+  | { step: 'ready'; check?: MediaCheck }
+  | { step: 'job'; check?: MediaCheck; job: DownloadJob }
+  | { step: 'failed'; check?: MediaCheck; error: string }
 const media = new Map<string, MediaState>()
+const mediaBook = new Map<string, LibraryBook>() // livre de la page où le lien a été trouvé
 const polling = new Set<string>()
-// contrôles de licence : 3 à la fois (chaque contrôle interroge le site)
+// contrôles de licence (affichage) : 3 à la fois (chaque contrôle interroge le site)
 const checkQueue: string[] = []
 let checking = 0
 function pumpChecks() {
@@ -206,8 +361,11 @@ function pumpChecks() {
     const url = checkQueue.shift()!
     checking++
     checkMedia(url)
-      .then((check) => setMedia(url, check.allowed ? { step: 'ready', check } : { step: 'none', reason: check.reason }))
-      .catch(() => setMedia(url, { step: 'none', reason: 'contrôle impossible' }))
+      .then((check) => {
+        const state = media.get(url)
+        if (state) setMedia(url, { ...state, check })
+      })
+      .catch(() => {}) // licence inconnue : le bouton reste proposé
       .finally(() => { checking--; pumpChecks() })
   }
 }
@@ -219,12 +377,13 @@ function setMedia(url: string, state: MediaState) {
   }
 }
 
-function mediaSlot(url: string): HTMLElement | null {
+function mediaSlot(url: string, book: Book | null): HTMLElement | null {
   if (!isMediaUrl(url)) return null
-  const slot = el('span', { className: 'dl' })
+  if (book) mediaBook.set(url, libraryBook(book))
+  const slot = el('div', { className: 'dl' })
   slot.dataset.url = url
   if (!media.has(url)) {
-    media.set(url, { step: 'checking' })
+    media.set(url, { step: 'ready' })
     checkQueue.push(url)
     pumpChecks()
   }
@@ -232,42 +391,64 @@ function mediaSlot(url: string): HTMLElement | null {
   return slot
 }
 
-function drawMedia(slot: HTMLElement, url: string) {
-  const state = media.get(url)
-  if (!state || state.step === 'checking') return slot.replaceChildren(el('small', { className: 'muted' }, 'vérification de la licence…'))
-  if (state.step === 'none') {  // pas de licence libre : simple lien, avec la raison
-    return slot.replaceChildren(el('small', { className: 'muted', title: 'Seuls les contenus sous licence Creative Commons ou dans le domaine public peuvent être téléchargés' },
-      `Téléchargement non proposé : ${state.reason ?? 'licence non libre'}`))
-  }
-  const lic = el('small', { className: 'license', title: state.check.license ?? '' },
-    `${shortLicense(state.check.license)}${state.check.uploader ? ` · ${state.check.uploader}` : ''}`)
-  if (state.step === 'ready' || state.step === 'failed') {
-    const btn = el('button', { type: 'button', className: 'secondary small' }, '⬇ Télécharger')
-    btn.addEventListener('click', () => requestDownload(url, state.check))
-    return slot.replaceChildren(btn, lic,
-      state.step === 'failed' ? el('small', { className: 'error' }, ` ${state.error}`) : '')
-  }
-  const { job } = state
-  if (job.status === 'done') {
-    const a = el('a', { className: 'button small', href: downloadFileUrl(job.id), download: job.filename ?? '' },
-      `💾 Enregistrer${job.size ? ` (${formatSize(job.size)})` : ''}`)
-    return slot.replaceChildren(a, lic)
-  }
-  const pct = job.progress != null ? ` ${Math.round(job.progress * 100)} %` : ''
-  slot.replaceChildren(el('small', {}, job.status === 'queued' ? '⏳ en attente…' : `⏳ préparation sur le serveur…${pct}`), lic)
+/** Licence déclarée par la source, à côté du bouton (libre reconnue ou texte brut). */
+function licenseLabel(check?: MediaCheck): HTMLElement | null {
+  if (!check?.license) return null
+  const text = check.license_key ? shortLicense(check.license) : check.license
+  return el('small', { className: 'license', title: check.license },
+    `${text}${check.uploader ? ` · ${check.uploader}` : ''}`)
 }
 
-async function requestDownload(url: string, check: MediaCheck) {
+function listen(job: DownloadJob, url: string): LibraryItem {
+  return addToLibrary(job, mediaBook.get(url) ?? null)
+}
+
+function drawMedia(slot: HTMLElement, url: string) {
+  const state = media.get(url)
+  if (!state) return
+  const lic = licenseLabel(state.check)
+  const failed = state.step === 'failed' ? el('small', { className: 'error' }, state.error) : null
+  const keep = (...nodes: (HTMLElement | null)[]) => nodes.filter((n): n is HTMLElement => !!n)
+  if (state.step === 'job' && state.job.status === 'done') {
+    const job = state.job
+    const playing = currentId() === job.id && isPlaying()
+    const play = el('button', { type: 'button', className: 'pill accent' },
+      icon(playing ? 'pause' : 'play'), playing ? 'Pause' : 'Écouter')
+    play.addEventListener('click', () => playItem(listen(job, url)))
+    const save = el('a', { className: 'icon-btn', href: downloadFileUrl(job.id), download: job.filename ?? '',
+      title: `Enregistrer le MP3${job.size ? ` (${formatSize(job.size)})` : ''}` }, icon('save'))
+    save.setAttribute('aria-label', save.title)
+    return slot.replaceChildren(el('div', { className: 'dl-row' }, play, save), ...keep(lic))
+  }
+  if (state.step === 'job') {
+    const p = state.job.progress ?? 0
+    const step = state.job.status === 'queued' ? 'en attente'
+      : state.job.phase === 'convert' ? 'conversion MP3' : 'téléchargement'
+    const ring = el('span', { className: 'ring' })
+    ring.style.setProperty('--p', String(state.job.status === 'queued' ? 0 : p))
+    return slot.replaceChildren(
+      el('div', { className: 'dl-row busy' }, ring,
+        el('small', {}, `${step}${state.job.status === 'running' ? ` ${Math.round(p * 100)} %` : '…'}`)),
+      ...keep(lic))
+  }
+  const btn = el('button', { type: 'button', className: 'pill' }, icon('download'), 'MP3')
+  btn.title = 'Préparer le MP3 sur le serveur'
+  btn.addEventListener('click', () => requestDownload(url, state.check))
+  slot.replaceChildren(el('div', { className: 'dl-row' }, btn), ...keep(lic, failed))
+}
+
+async function requestDownload(url: string, check?: MediaCheck) {
   try {
     const job = await startDownload(url)
     setMedia(url, { step: 'job', check, job })
+    if (job.status === 'done') listen(job, url)
     pollDownload(url, check, job)
   } catch (err) {
     setMedia(url, { step: 'failed', check, error: err instanceof Error ? err.message : 'erreur' })
   }
 }
 
-async function pollDownload(url: string, check: MediaCheck, job: DownloadJob) {
+async function pollDownload(url: string, check: MediaCheck | undefined, job: DownloadJob) {
   if (polling.has(job.id)) return
   polling.add(job.id)
   try {
@@ -275,6 +456,10 @@ async function pollDownload(url: string, check: MediaCheck, job: DownloadJob) {
       await new Promise((r) => setTimeout(r, 1500))
       job = await downloadStatus(job.id)
       setMedia(url, { step: 'job', check, job })
+      if (job.status === 'done') {
+        listen(job, url)
+        toast(`« ${job.title ?? 'MP3'} » est prêt : ajouté à la bibliothèque`)
+      }
     }
     if (job.status === 'error') setMedia(url, { step: 'failed', check, error: job.error ?? 'échec du téléchargement' })
   } catch {
@@ -287,22 +472,32 @@ async function pollDownload(url: string, check: MediaCheck, job: DownloadJob) {
 function renderLinks(container: HTMLElement) {
   if (!linksState) return container.replaceChildren()
   const { kind, status, data, error } = linksState
-  const title = el('h2', {}, `${kind.icon} ${kind.label} — résultats web`.trim())
-  if (status === 'loading') return container.replaceChildren(title, el('p', { className: 'status' }, 'Recherche en cours…'))
+  const title = el('h2', {}, `${kind.icon} ${kind.label}`.trim())
+  if (status === 'loading') {
+    return container.replaceChildren(title, el('p', { className: 'status' }, 'Recherche en cours…'),
+      el('ol', { className: 'tracklist' }, ...Array.from({ length: 4 }, () => el('li', { className: 'track skeleton-row' }))))
+  }
   if (status === 'error') return container.replaceChildren(title, el('p', { className: 'status' }, error ?? 'Erreur'))
   const results = data!.results
   const ran = data!.queries.filter((q) => q.count !== null).map((q) => q.query)
+  const book = lastRender?.book ?? null
   container.replaceChildren(
-    title,
-    el('p', { className: 'status' },
-      (results.length ? '' : 'Aucun résultat trouvé. ') + `Recherche : ${ran.join(' · ')}`),
-    el('ul', { className: 'weblinks' }, ...results.map((r) =>
-      el('li', {},
-        el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer' }, r.title),
-        el('small', {}, r.domain, r.duration ? ` · ⏱ ${formatDuration(r.duration)}` : ''),
-        r.content && el('p', {}, r.content),
-        mediaSlot(r.url),
-      ))),
+    el('header', { className: 'section-head' }, title,
+      el('p', { className: 'status' }, (results.length ? `${results.length} résultat(s) · ` : 'Aucun résultat trouvé · ') + ran.join(' · '))),
+    el('ol', { className: 'tracklist' }, ...results.map((r, n) => {
+      const slot = mediaSlot(r.url, book)
+      const open = el('a', { className: 'icon-btn', href: r.url, target: '_blank', rel: 'noopener noreferrer', title: 'Ouvrir le lien' },
+        icon('external'))
+      open.setAttribute('aria-label', 'Ouvrir le lien')
+      return el('li', { className: 'track' + (slot ? ' media' : '') },
+        el('span', { className: 'track-n' }, String(n + 1)),
+        el('div', { className: 'track-main' },
+          el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer', className: 'track-title' }, r.title),
+          el('small', {}, r.domain, r.duration ? el('span', { className: 'only-narrow' }, ` · ${formatDuration(r.duration)}`) : ''),
+          r.content && el('p', { className: 'track-desc' }, r.content)),
+        el('span', { className: 'track-dur' }, r.duration ? formatDuration(r.duration) : ''),
+        el('div', { className: 'track-actions' }, slot, open))
+    })),
   )
 }
 
@@ -333,50 +528,69 @@ function renderBook(book: Book, loading: boolean) {
   lastRender = { book, loading }
   document.title = `${book.title} — GetBook`
   const fromSearch = (history.state as { fromSearch?: boolean } | null)?.fromSearch
-  const back = el('a', { className: 'back', href: '/' }, '← ' + (fromSearch ? 'Retour aux résultats' : 'Nouvelle recherche'))
-  back.addEventListener('click', (e) => {
-    e.preventDefault()
+  const back = iconButton(icon('backArrow'), fromSearch ? 'Retour aux résultats' : 'Nouvelle recherche', 'icon-btn back')
+  back.addEventListener('click', () => {
     if (fromSearch) history.back()
     else navigate('/')
   })
 
-  const copyBtn = el('button', { type: 'button' }, 'Copier les métadonnées (JSON)')
+  const copyBtn = iconButton(icon('copy'), 'Copier les métadonnées (JSON)')
   copyBtn.addEventListener('click', async () => {
     await navigator.clipboard.writeText(JSON.stringify(book, null, 2))
-    copyBtn.textContent = 'Copié ✓'
+    toast('Métadonnées copiées')
   })
-  const shareBtn = 'share' in navigator
-    ? el('button', { type: 'button', className: 'secondary' }, 'Partager')
-    : null
+  const shareBtn = 'share' in navigator ? iconButton(icon('share'), 'Partager') : null
   shareBtn?.addEventListener('click', () => navigator.share({ title: book.title, url: location.href }).catch(() => {}))
 
   const webLinks = el('section', { className: 'book-weblinks' })
   linksContainer = webLinks
   renderLinks(webLinks)
-  const linkButtons = linkKinds.map((kind) => {
-    const b = el('button', { type: 'button', className: 'secondary' }, `${kind.icon} ${kind.label}`.trim())
+  const linkButtons = linkKinds.map((kind, n) => {
+    const active = linksState?.kind.key === kind.key
+    const b = el('button', { type: 'button', className: 'pill' + (n === 0 || active ? ' accent' : '') },
+      `${kind.icon} ${kind.label}`.trim())
     b.addEventListener('click', () => {
       loadLinks(book, kind)
+      for (const o of b.parentElement!.querySelectorAll('.pill')) o.classList.toggle('accent', o === b)
       webLinks.scrollIntoView({ behavior: 'smooth', block: 'start' })
     })
     return b
   })
 
   const links = Object.entries(book.links).map(([k, href]) =>
-    el('a', { href, target: '_blank', rel: 'noopener noreferrer' }, `Voir sur ${SOURCE_NAMES[k] ?? k}`))
+    el('a', { href, target: '_blank', rel: 'noopener noreferrer' }, SOURCE_NAMES[k] ?? k))
 
   const synopsis = book.description
     ? el('p', { className: 'synopsis' }, book.description)
     : el('p', { className: 'synopsis muted' }, loading ? 'Chargement du synopsis…' : 'Pas de synopsis disponible.')
 
-  bookView.replaceChildren(...([
-    back,
-    el('article', { className: 'book' },
-      el('div', { className: 'book-cover' }, cover(book, true)),
-      el('div', { className: 'book-info' },
+  const year = book.published_date?.match(/\d{4}/)?.[0]
+  const hero = el('header', { className: 'hero' },
+    el('div', { className: 'hero-bg' }),
+    el('div', { className: 'hero-top' }, back),
+    el('div', { className: 'hero-inner' },
+      el('div', { className: 'hero-cover' }, cover(book, true)),
+      el('div', { className: 'hero-text' },
+        el('span', { className: 'eyebrow' }, 'Livre'),
         el('h1', {}, book.title),
         book.subtitle && el('p', { className: 'subtitle' }, book.subtitle),
-        el('p', { className: 'authors' }, book.authors.join(', ') || 'Auteur inconnu'),
+        el('p', { className: 'hero-meta' },
+          el('strong', {}, book.authors.join(', ') || 'Auteur inconnu'),
+          ...[book.publisher, year, book.page_count ? `${book.page_count} pages` : null]
+            .filter(Boolean).map((t) => ` · ${t}`)))))
+  const src = book.cover_url ?? book.thumbnail_url
+  if (src) hero.style.setProperty('--cover', `url("${new URL(src, location.href).href.replace(/"/g, '%22')}")`)
+
+  bookView.replaceChildren(...([
+    hero,
+    el('div', { className: 'actions-bar' },
+      el('div', { className: 'pills' }, ...linkButtons),
+      el('div', { className: 'tools' }, copyBtn, shareBtn)),
+    webLinks,
+    el('div', { className: 'book-columns' },
+      el('section', { className: 'book-synopsis' }, el('h2', {}, 'Synopsis'), synopsis),
+      el('aside', { className: 'details' },
+        el('h2', {}, 'Détails'),
         el('dl', {},
           ...row('Éditeur', book.publisher),
           ...row('Publication', book.published_date),
@@ -388,12 +602,8 @@ function renderBook(book: Book, loading: boolean) {
         ),
         book.categories.length > 0 &&
           el('ul', { className: 'tags' }, ...book.categories.map((c) => el('li', {}, c))),
-        el('div', { className: 'actions' }, ...linkButtons, copyBtn, shareBtn),
-      ),
-    ),
-    webLinks,
-    el('section', { className: 'book-synopsis' }, el('h2', {}, 'Synopsis'), synopsis),
-    links.length > 0 && el('p', { className: 'links' }, ...links),
+        links.length > 0 && el('p', { className: 'links' }, 'Voir sur ', ...links.flatMap((a, i) => i ? [', ', a] : [a])),
+      )),
     loading && el('p', { className: 'status' }, 'Mise à jour des informations…'),
   ].filter((c): c is HTMLElement => !!c)))
 }
@@ -403,7 +613,7 @@ async function showBook(key: string) {
   currentKey = key
   const known = recallBook(key)
   if (known) renderBook(known, true)
-  else bookView.replaceChildren(el('p', { className: 'status' }, 'Chargement…'))
+  else bookView.replaceChildren(el('p', { className: 'status page-pad' }, 'Chargement…'))
 
   try {
     const full = await getBook(key, state.lang || 'fr')
@@ -415,11 +625,9 @@ async function showBook(key: string) {
     if (known) renderBook(known, false) // on garde ce qu'on a (hors ligne, source en panne…)
     else {
       const msg = err instanceof ApiError && err.status === 404 ? 'Livre introuvable.' : 'Impossible de charger ce livre.'
-      bookView.replaceChildren(
-        el('a', { className: 'back', href: '/', }, '← Nouvelle recherche'),
-        el('p', { className: 'status' }, msg),
-      )
-      bookView.querySelector('a')!.setAttribute('data-link', '')
+      const back = el('a', { className: 'back-link', href: '/' }, '← Nouvelle recherche')
+      back.setAttribute('data-link', '')
+      bookView.replaceChildren(el('div', { className: 'page-pad' }, back, el('p', { className: 'status' }, msg)))
     }
   }
 }

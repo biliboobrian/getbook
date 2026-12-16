@@ -9,16 +9,17 @@ from typing import Annotated
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi import Path as PathParam
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .config import get_settings
 from .covers import CoverStore, localize
 from .db import Database
-from .downloads import Downloader, DownloadJob, MediaCheck, is_media_url, media_type
+from .downloads import Downloader, DownloadJob, MediaCheck, Track, is_media_url, media_type
 from .fuzzy import fold, rerank
+from .licenses import LicensePolicy, LicenseRule, LicensesAdmin, describe
 from .merge import merge
 from .models import Book, DescriptionResponse, SearchResponse
 from .profiles import FIELDS, LinkKind, LinkProfile
@@ -311,10 +312,38 @@ async def admin_test(request: Request, body: TestRequest) -> TestResponse:
     return TestResponse(book=localize(book), links=links)
 
 
+class LicensesUpdate(BaseModel):
+    rules: list[LicenseRule]
+    require_license: bool = False
+
+
+async def _licenses_admin(request: Request) -> LicensesAdmin:
+    downloader: Downloader = request.app.state.downloads
+    return LicensesAdmin(licenses=describe(downloader.policy), seen=await downloader.seen_licenses(),
+                         require_license=downloader.policy.require_license)
+
+
+@admin.get("/licenses", response_model=LicensesAdmin)
+async def admin_licenses(request: Request) -> LicensesAdmin:
+    """Licences déclarées par les sources, et licences rencontrées dans les liens."""
+    return await _licenses_admin(request)
+
+
+@admin.put("/licenses", response_model=LicensesAdmin)
+async def admin_save_licenses(request: Request, body: LicensesUpdate) -> LicensesAdmin:
+    """S'applique aussitôt, y compris aux liens déjà contrôlés (la licence brute est en cache)."""
+    try:
+        policy = LicensePolicy(rules=body.rules, require_license=body.require_license)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()[0]["msg"].removeprefix("Value error, ")) from exc
+    await request.app.state.downloads.set_policy(policy)
+    return await _licenses_admin(request)
+
+
 app.include_router(admin)
 
 
-# ---------- téléchargement des liens sous licence libre (yt-dlp) ----------
+# ---------- téléchargement des liens vidéo / audio (yt-dlp) ----------
 
 def _downloader(request: Request) -> Downloader:
     if not settings.downloads_enabled:
@@ -328,7 +357,7 @@ class DownloadRequest(BaseModel):
 
 @app.get("/api/media/check", response_model=MediaCheck)
 async def media_check(request: Request, url: Annotated[str, Query(min_length=8, max_length=2000)]) -> MediaCheck:
-    """Le lien peut-il être téléchargé ? (licence Creative Commons ou domaine public)"""
+    """Le lien peut-il être téléchargé ? (site pris en charge, licence déclarée pour l'affichage)"""
     return await _downloader(request).check(url)
 
 
@@ -359,6 +388,77 @@ async def download_file(request: Request, jid: Annotated[str, PathParam(pattern=
         raise HTTPException(status_code=404, detail="Fichier indisponible")
     await downloader.touch(jid)
     return FileResponse(path, filename=path.name, media_type=media_type(path), headers={"Cache-Control": "private, max-age=3600"})
+
+
+async def _ready_file(request: Request, jid: str) -> tuple[Downloader, Path]:
+    downloader = _downloader(request)
+    job = await downloader.get(jid)
+    path = downloader.file(job) if job else None
+    if path is None:
+        raise HTTPException(status_code=404, detail="Fichier indisponible")
+    return downloader, path
+
+
+@app.get("/api/downloads/{jid}/tracks", response_model=list[Track])
+async def download_tracks(request: Request, jid: Annotated[str, PathParam(pattern=r"^[0-9a-f]{20}$")]) -> list[Track]:
+    """Pistes écoutables dans l'app (un livre en chapitres : une piste par chapitre)."""
+    downloader, path = await _ready_file(request, jid)
+    tracks = await asyncio.to_thread(downloader.tracks, path)
+    return [Track(index=i, name=name, size=size) for i, (name, _, size) in enumerate(tracks)]
+
+
+@app.get("/api/downloads/{jid}/tracks/{n}")
+async def download_track(request: Request, jid: Annotated[str, PathParam(pattern=r"^[0-9a-f]{20}$")],
+                         n: Annotated[int, PathParam(ge=0, le=1000)]) -> Response:
+    """Lecture d'une piste dans le lecteur de l'app, avec avance rapide (en-tête Range)."""
+    downloader, path = await _ready_file(request, jid)
+    tracks = await asyncio.to_thread(downloader.tracks, path)
+    if n >= len(tracks):
+        raise HTTPException(status_code=404, detail="Piste inconnue")
+    name, offset, size = tracks[n]
+    await downloader.touch(jid)
+    mtype = media_type(Path(name)) or "application/octet-stream"
+    headers = {"Cache-Control": "private, max-age=3600", "Accept-Ranges": "bytes"}
+    if path.suffix.lower() != ".zip":
+        return FileResponse(path, media_type=mtype, headers=headers)
+    start, end = 0, size - 1
+    status = 200
+    if rng := _byte_range(request.headers.get("range"), size):
+        start, end = rng
+        status = 206
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    elif request.headers.get("range"):
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+    headers["Content-Length"] = str(end - start + 1)
+    return StreamingResponse(_read_part(path, offset + start, end - start + 1), status_code=status,
+                             media_type=mtype, headers=headers)
+
+
+def _byte_range(header: str | None, size: int) -> tuple[int, int] | None:
+    """« bytes=100-199 », « bytes=100- », « bytes=-500 » → (début, fin) inclus ; None si invalide."""
+    if not header or not header.startswith("bytes=") or "," in header or size == 0:
+        return None
+    first, _, last = header[6:].strip().partition("-")
+    try:
+        if first:
+            start, end = int(first), int(last) if last else size - 1
+        else:
+            start, end = size - int(last), size - 1
+    except ValueError:
+        return None
+    start, end = max(start, 0), min(end, size - 1)
+    return (start, end) if start <= end else None
+
+
+async def _read_part(path: Path, offset: int, length: int):
+    with path.open("rb") as f:
+        await asyncio.to_thread(f.seek, offset)
+        while length > 0:
+            chunk = await asyncio.to_thread(f.read, min(length, 256 * 1024))
+            if not chunk:
+                break
+            length -= len(chunk)
+            yield chunk
 
 
 @app.get("/api/covers/{name}")

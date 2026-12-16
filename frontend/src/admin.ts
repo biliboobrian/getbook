@@ -22,6 +22,30 @@ interface LinkProfile {
   require_duration: boolean
 }
 
+interface LicenseInfo {
+  key: string
+  label: string
+  description: string
+  enabled: boolean
+  markers: string[]
+  custom: boolean
+}
+
+interface SeenLicense {
+  license: string | null
+  count: number
+  key: string | null
+  allowed: boolean
+  reason: string | null
+  example: string | null
+}
+
+interface LicensesAdmin {
+  licenses: LicenseInfo[]
+  seen: SeenLicense[]
+  require_license: boolean
+}
+
 interface AdminInfo {
   fields: Record<string, string>
   searxng: boolean
@@ -40,6 +64,8 @@ const logoutBtn = $<HTMLButtonElement>('#logout')
 const list = $<HTMLUListElement>('#profile-list')
 const editor = $<HTMLElement>('#editor')
 const newBtn = $<HTMLButtonElement>('#new-profile')
+const licensesBtn = $<HTMLButtonElement>('#licenses-btn')
+const licensesSummary = $<HTMLElement>('#licenses-summary')
 
 type Child = Node | string | null | undefined | false
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -113,6 +139,9 @@ logoutBtn.addEventListener('click', () => {
 // ---------- État ----------
 let info: AdminInfo = { fields: {}, searxng: false }
 let profiles: LinkProfile[] = []
+let licenses: LicensesAdmin = { licenses: [], seen: [], require_license: false }
+// pseudo-sélection : page des licences (impossible comme clé de type)
+const LICENSES_PAGE = '@licenses'
 // clé du type édité ('' = nouveau), gardée au rechargement de la page
 const SELECTED_KEY = 'getbook:admin-selected'
 let selected: string | null = sessionStorage.getItem(SELECTED_KEY)
@@ -124,13 +153,14 @@ const EMPTY: LinkProfile = {
 }
 
 async function start() {
-  ;[info, profiles] = await Promise.all([api<AdminInfo>('GET', '/info'), api<LinkProfile[]>('GET', '/profiles')])
+  ;[info, profiles, licenses] = await Promise.all([
+    api<AdminInfo>('GET', '/info'), api<LinkProfile[]>('GET', '/profiles'), api<LicensesAdmin>('GET', '/licenses')])
   loginView.hidden = true
   adminView.hidden = false
   logoutBtn.hidden = false
   passwordInput.value = ''
   loginError.textContent = ''
-  if (selected === null || (selected && !profiles.some((p) => p.key === selected))) {
+  if (selected === null || (selected && selected !== LICENSES_PAGE && !profiles.some((p) => p.key === selected))) {
     selected = profiles[0]?.key ?? ''
   }
   sessionStorage.setItem(SELECTED_KEY, selected)
@@ -144,7 +174,19 @@ newBtn.addEventListener('click', () => {
   renderEditor()
 })
 
+licensesBtn.addEventListener('click', () => {
+  selected = LICENSES_PAGE
+  sessionStorage.setItem(SELECTED_KEY, selected)
+  renderList()
+  renderEditor()
+})
+
 function renderList() {
+  licensesBtn.className = selected === LICENSES_PAGE ? 'active' : ''
+  const on = licenses.licenses.filter((l) => l.enabled).length
+  licensesSummary.textContent = licenses.require_license
+    ? `${on} / ${licenses.licenses.length} acceptée(s)`
+    : 'sans restriction'
   list.replaceChildren(...profiles.map((p) => {
     const btn = el('button', { type: 'button', className: p.key === selected ? 'active' : '' },
       el('span', {}, `${p.icon} ${p.label}`.trim()),
@@ -165,6 +207,7 @@ function field(label: string, input: HTMLElement, hint?: string): HTMLElement {
 }
 
 function renderEditor() {
+  if (selected === LICENSES_PAGE) return editor.replaceChildren(licensesPanel())
   const isNew = selected === ''
   const p: LinkProfile = structuredClone(isNew ? EMPTY : profiles.find((x) => x.key === selected) ?? EMPTY)
 
@@ -312,6 +355,136 @@ function flash(message: string) {
     s.textContent = message
     s.className = 'status ok'
   }
+}
+
+// ---------- Licences de téléchargement ----------
+const splitLines = (t: HTMLTextAreaElement) => t.value.split('\n').map((m) => m.trim()).filter(Boolean)
+
+// identifiant d'une licence ajoutée, tiré de son nom (ex. « GNU FDL 1.3 » → gnu-fdl-1-3)
+function licenseKey(label: string, taken: Set<string>): string {
+  const base = label.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'licence'
+  let key = base
+  for (let i = 2; taken.has(key); i++) key = `${base}-${i}`
+  taken.add(key)
+  return key
+}
+
+function licensesPanel(): HTMLElement {
+  const builtin = licenses.licenses.filter((l) => !l.custom).map((l) => {
+    const enabled = el('input', { type: 'checkbox', checked: l.enabled })
+    const markers = el('textarea', { value: l.markers.join('\n'), rows: 2, spellcheck: false,
+      placeholder: 'synonymes, un par ligne (facultatif)' })
+    const row = el('tr', {},
+      el('td', {}, el('label', { className: 'field checkbox' }, enabled,
+        el('span', {}, el('strong', {}, l.label), el('br'), el('small', {}, l.description)))),
+      el('td', {}, markers))
+    return { row, read: () => ({ key: l.key, enabled: enabled.checked, markers: splitLines(markers) }) }
+  })
+
+  // licences ajoutées : nom, description, textes de reconnaissance, suppression
+  type CustomRow = { row: HTMLElement; read: () => object | null }
+  const customBody = el('tbody', {})
+  const customRows: CustomRow[] = []
+  const customEmpty = el('p', { className: 'muted' }, 'Aucune licence ajoutée.')
+  const addCustom = (l?: LicenseInfo) => {
+    const enabled = el('input', { type: 'checkbox', checked: l?.enabled ?? true, title: 'Acceptée' })
+    const label = el('input', { value: l?.label ?? '', maxLength: 60, placeholder: 'ex. GNU FDL', required: true })
+    const description = el('input', { value: l?.description ?? '', maxLength: 200, placeholder: 'description (facultatif)' })
+    const markers = el('textarea', { value: l?.markers.join('\n') ?? '', rows: 2, spellcheck: false, required: true,
+      placeholder: 'textes qui la désignent, un par ligne\nex. gnu free documentation license' })
+    const remove = el('button', { type: 'button', className: 'danger small', title: 'Supprimer' }, 'Supprimer')
+    const entry: CustomRow = {
+      row: el('tr', {},
+        el('td', {}, el('div', { className: 'custom-license' },
+          el('label', { className: 'field checkbox' }, enabled, el('span', {}, 'Acceptée')),
+          label, description)),
+        el('td', {}, markers, remove)),
+      read: () => ({ key: l?.key ?? '', custom: true, enabled: enabled.checked, label: label.value.trim(),
+        description: description.value.trim(), markers: splitLines(markers) }),
+    }
+    remove.addEventListener('click', () => {
+      customRows.splice(customRows.indexOf(entry), 1)
+      entry.row.remove()
+      customEmpty.hidden = customRows.length > 0
+    })
+    customRows.push(entry)
+    customBody.append(entry.row)
+    customEmpty.hidden = true
+    if (!l) label.focus()
+  }
+  licenses.licenses.filter((l) => l.custom).forEach((l) => addCustom(l))
+  customEmpty.hidden = customRows.length > 0
+  const addBtn = el('button', { type: 'button', className: 'secondary' }, '+ Ajouter une licence')
+  addBtn.addEventListener('click', () => addCustom())
+
+  const readRules = () => {
+    const taken = new Set(licenses.licenses.filter((l) => !l.custom).map((l) => l.key))
+    const custom = customRows.map((r) => r.read() as { key: string; label: string })
+    custom.forEach((c) => c.key && taken.add(c.key))
+    custom.forEach((c) => { if (!c.key) c.key = licenseKey(c.label, taken) })
+    return [...builtin.map((r) => r.read()), ...custom]
+  }
+
+  const status = el('p', { className: 'status', role: 'status' })
+  const requireLicense = el('input', { type: 'checkbox', checked: licenses.require_license })
+  const form = el('form', { className: 'profile-form' })
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault()
+    status.textContent = 'Enregistrement…'
+    status.className = 'status'
+    try {
+      licenses = await api<LicensesAdmin>('PUT', '/licenses',
+        { rules: readRules(), require_license: requireLicense.checked })
+      renderList()
+      renderEditor()
+      flash('Enregistré ✓ — appliqué tout de suite, y compris aux liens déjà vérifiés.')
+    } catch (err) {
+      status.textContent = err instanceof Error ? err.message : String(err)
+      status.className = 'status error'
+    }
+  })
+
+  const seen = licenses.seen.length
+    ? el('table', { className: 'licenses seen' },
+      el('thead', {}, el('tr', {}, el('th', {}, 'Licence déclarée par la source'), el('th', {}, 'Reconnue comme'),
+        el('th', {}, 'Liens'), el('th', {}, 'Téléchargement'))),
+      el('tbody', {}, ...licenses.seen.map((s) => el('tr', {},
+        el('td', {}, s.example
+          ? el('a', { href: s.example, target: '_blank', rel: 'noopener noreferrer' }, s.license ?? '(non indiquée)')
+          : s.license ?? '(non indiquée)'),
+        el('td', {}, s.key ? licenses.licenses.find((l) => l.key === s.key)?.label ?? s.key : '—'),
+        el('td', {}, String(s.count)),
+        el('td', { className: s.allowed ? 'ok' : 'muted' }, s.allowed ? '✓ proposé' : s.reason ?? 'refusé')))))
+    : el('p', { className: 'muted' }, 'Aucun lien vérifié pour le moment.')
+
+  form.append(
+    el('h2', {}, el('span', { className: 'editing' }, 'Réglages ', el('strong', {}, '⚖️ Licences'))),
+    el('p', { className: 'hint' },
+      'Le bouton ⬇ Télécharger est proposé sur tous les liens des sites pris en charge, sans condition ' +
+      'de licence ; la licence déclarée par la source est affichée à côté. Les réglages ci-dessous ne ' +
+      "servent qu'à restreindre ce bouton si nécessaire."),
+    el('label', { className: 'field checkbox' }, requireLicense,
+      el('span', {}, 'Ne proposer le téléchargement que pour les licences acceptées')),
+    el('p', { className: 'hint' },
+      "Décoché (par défaut), tous les liens sont téléchargeables. Coché, le bouton n'apparaît que si la " +
+      'licence déclarée par la source fait partie des licences cochées ci-dessous.'),
+    el('fieldset', {},
+      el('legend', {}, 'Licences acceptées'),
+      el('table', { className: 'licenses' }, el('tbody', {}, ...builtin.map((r) => r.row)))),
+    el('fieldset', {},
+      el('legend', {}, 'Licences ajoutées'),
+      el('p', { className: 'hint' },
+        "Une autre licence libre (GNU FDL, Licence Ouverte, WTFPL…) : elle est reconnue quand la licence " +
+        "déclarée par la source contient l'un de ses textes. Les licences non libres sont refusées."),
+      el('table', { className: 'licenses' }, customBody),
+      customEmpty,
+      addBtn),
+    el('div', { className: 'actions' }, el('button', { type: 'submit' }, 'Enregistrer')),
+    status,
+    el('fieldset', {}, el('legend', {}, 'Licences rencontrées'), seen),
+  )
+  return form
 }
 
 // ---------- Test sur un livre ----------

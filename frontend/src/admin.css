@@ -57,3 +57,18 @@ input[readonly] { opacity: 0.6; }
 @media (prefers-color-scheme: dark) { .results a { color: #8ab4f8; } }
 .results small { color: var(--muted); }
 .results p { margin: 0; font-size: 0.85rem; }
+
+.licenses { width: 100%; border-collapse: collapse; }
+.licenses td, .licenses th { padding: 0.4rem 0.5rem; vertical-align: top; text-align: left; border-bottom: 1px solid #8882; }
+.licenses .field.checkbox { padding-top: 0; margin: 0; align-items: flex-start; gap: 0.5rem; }
+.licenses .field.checkbox input { margin-top: 0.25rem; }
+.licenses textarea { min-width: 220px; }
+.licenses.seen th { font-size: 0.85rem; color: var(--muted); font-weight: 500; }
+.licenses.seen td { font-size: 0.9rem; word-break: break-word; }
+.licenses.seen .ok { color: #188038; }
+.licenses.seen a { color: #1a56b0; }
+@media (prefers-color-scheme: dark) { .licenses.seen a { color: #8ab4f8; } }
+.custom-license { display: flex; flex-direction: column; gap: 0.4rem; min-width: 200px; }
+.custom-license .field.checkbox { flex-direction: row; }
+.licenses td > textarea + button { margin-top: 0.4rem; }
+button.small { padding: 0.3rem 0.7rem; font-size: 0.85rem; }

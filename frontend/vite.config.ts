@@ -19,10 +19,10 @@ export default defineConfig({
       manifest: {
         name: 'GetBook',
         short_name: 'GetBook',
-        description: 'Métadonnées de livres : titre, auteur, jaquette, synopsis, éditeur',
+        description: 'Livres et livres audio : fiche, jaquette, synopsis, écoute',
         lang: 'fr',
-        theme_color: '#1f4e79',
-        background_color: '#ffffff',
+        theme_color: '#101217',
+        background_color: '#101217',
         display: 'standalone',
         start_url: '/',
         scope: '/',

@@ -12,7 +12,7 @@ class Settings(BaseSettings):
     # Instance SearXNG privée (boutons Ebook / Audiobook), ex. http://searxng:8080
     searxng_url: str | None = None
     web_links_ttl: int = 3 * 24 * 3600  # liens ebook / livre audio en cache
-    # Téléchargement (yt-dlp) des liens sous licence libre (Creative Commons / domaine public)
+    # Téléchargement (yt-dlp) des liens vidéo / audio (YouTube, Vimeo, archive.org…)
     downloads_enabled: bool = True
     download_max_file_mb: int = 2048  # par fichier
     downloads_max_gb: float = 10.0  # place totale ; les moins récemment demandés sont supprimés

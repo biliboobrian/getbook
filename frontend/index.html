@@ -2,32 +2,56 @@
 <html lang="fr">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="GetBook — métadonnées de livres : titre, auteur, jaquette, synopsis, éditeur" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="description" content="GetBook — livres et livres audio : fiche, jaquette, synopsis, écoute" />
+    <meta name="theme-color" content="#101217" />
     <title>GetBook</title>
   </head>
   <body>
-    <header class="topbar">
-      <a href="/" class="brand" data-link>GetBook</a>
-      <button id="install-btn" class="install" hidden>Installer</button>
-    </header>
+    <div class="app">
+      <nav class="sidebar" aria-label="Navigation principale">
+        <a href="/" class="brand" data-link>
+          <img src="/logo.svg" alt="" width="32" height="32" />
+          <span>GetBook</span>
+        </a>
+        <ul class="nav">
+          <li><a href="/" data-link data-nav="search"><span data-icon="search"></span><span>Rechercher</span></a></li>
+          <li><a href="/bibliotheque" data-link data-nav="library"><span data-icon="library"></span><span>Bibliothèque</span></a></li>
+        </ul>
+        <button id="install-btn" class="install" type="button" hidden><span data-icon="install"></span><span>Installer l'app</span></button>
+      </nav>
 
-    <main id="search-view">
-      <form id="search-form" class="search" role="search">
-        <input id="q" name="q" type="search" placeholder="Titre, auteur ou ISBN…" autocomplete="off" required />
-        <select id="lang" name="lang" aria-label="Langue">
-          <option value="fr">Français</option>
-          <option value="en">Anglais</option>
-          <option value="">Toutes langues</option>
-        </select>
-        <button type="submit">Chercher</button>
-      </form>
-      <p id="status" class="status" role="status"></p>
-      <ul id="results" class="grid"></ul>
-      <button id="more" class="more" hidden>Plus de résultats</button>
-    </main>
+      <div class="content">
+        <main id="search-view">
+          <header class="search-head">
+            <form id="search-form" class="search" role="search">
+              <label class="search-box">
+                <span data-icon="search"></span>
+                <input id="q" name="q" type="search" placeholder="Titre, auteur ou ISBN…" autocomplete="off" enterkeyhint="search" required />
+              </label>
+              <select id="lang" name="lang" aria-label="Langue">
+                <option value="fr">Français</option>
+                <option value="en">Anglais</option>
+                <option value="">Toutes langues</option>
+              </select>
+              <button type="submit" class="primary">Chercher</button>
+            </form>
+          </header>
+          <section id="home" class="home"></section>
+          <p id="status" class="status" role="status"></p>
+          <ul id="results" class="grid"></ul>
+          <button id="more" class="more ghost" type="button" hidden>Plus de résultats</button>
+        </main>
 
-    <main id="book-view" hidden></main>
+        <main id="book-view" hidden></main>
+        <main id="library-view" hidden></main>
+      </div>
+    </div>
+
+    <nav class="tabbar" aria-label="Navigation">
+      <a href="/" data-link data-nav="search"><span data-icon="search"></span><span>Rechercher</span></a>
+      <a href="/bibliotheque" data-link data-nav="library"><span data-icon="library"></span><span>Bibliothèque</span></a>
+    </nav>
 
     <p id="offline" class="offline" hidden>Hors ligne</p>
     <script type="module" src="/src/main.ts"></script>

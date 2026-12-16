@@ -7,13 +7,16 @@ bloquer le serveur."""
 import asyncio
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import urlencode
 
+from .fuzzy import main_title, words
 from .merge import fill
 from .models import Book
 from .profiles import DEFAULT_PROFILES, LinkProfile
@@ -53,6 +56,12 @@ CREATE TABLE IF NOT EXISTS link_profiles (
     updated_at REAL NOT NULL
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS app_settings (
+    key        TEXT PRIMARY KEY,       -- réglage de l'administration (licences…)
+    data       TEXT NOT NULL,          -- JSON
+    updated_at REAL NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS covers (
     hash       TEXT PRIMARY KEY,       -- empreinte des URLs d'origine
     urls       TEXT NOT NULL,          -- URLs candidates (JSON), par ordre de préférence
@@ -67,12 +76,33 @@ CREATE TABLE IF NOT EXISTS covers (
 # zoom=1 : seul niveau fiable (les zooms supérieurs renvoient surtout une image générique)
 GOOGLE_COVER = "https://books.google.com/books/content?vid=ISBN{isbn}&printsec=frontcover&img=1&zoom=1"
 OL_COVER = "https://covers.openlibrary.org/b/isbn/{isbn}-L.jpg?default=false"
+# Dernier recours : même œuvre retrouvée sur Open Library par titre + nom de l'auteur
+OL_TITLE_SEARCH = "https://openlibrary.org/search.json?"
+
+
+def title_search_url(book: Book) -> str | None:
+    """Recherche Open Library par titre principal et nom de l'auteur ; aucune sans auteur
+    (un titre seul, ex. « Victor Hugo », désignerait trop de livres différents)."""
+    surname = None
+    if book.authors:
+        # nom de famille : « Poe, Edgar Allan » (catalogues) ou « Edgar Allan Poe »
+        author = book.authors[0]
+        names = words(author.split(",")[0]) if "," in author else words(author)[-1:]
+        surname = max(names, key=len, default=None)
+    # titres de catalogue : guillemets et lettres restituées entre crochets (« trembleme[n]t »)
+    title = re.sub(r"\[([^\]]*)\]", r"\1", main_title(book.title))
+    title = re.sub(r"[\"«»“”]", "", title).strip()
+    if not surname or len(surname) < 2 or len(title) < 2:
+        return None
+    return OL_TITLE_SEARCH + urlencode({"title": title, "author": surname, "limit": 5,
+                                        "fields": "title,author_name,cover_i"})
 
 
 def cover_urls(book: Book) -> list[str]:
     """Jaquettes candidates, par ordre de préférence (la 1re qui fournit une vraie image
     l'emporte) : grande image de la source, Open Library par ISBN (grande), vignette de
-    la source, puis Google Books par ISBN (128 px, mais couvre beaucoup de livres)."""
+    la source, Google Books par ISBN (128 px, mais couvre beaucoup de livres), puis la
+    même œuvre cherchée sur Open Library par titre et auteur (livres sans ISBN…)."""
     isbn = book.isbn_13 or book.isbn_10
     if isbn and isbn.startswith("9790"):  # ISMN (partitions) : pas un livre
         isbn = None
@@ -81,6 +111,7 @@ def cover_urls(book: Book) -> list[str]:
         OL_COVER.format(isbn=isbn) if isbn else None,
         book.thumbnail_url,
         GOOGLE_COVER.format(isbn=isbn) if isbn else None,
+        title_search_url(book),
     ]
     return list(dict.fromkeys(u for u in urls if u and u.startswith("http")))
 
@@ -253,6 +284,15 @@ class Database:
     def delete_profile(self, key: str) -> bool:
         return self.conn.execute("DELETE FROM link_profiles WHERE key = ?", (key,)).rowcount > 0
 
+    # --- réglages de l'administration ---
+    def get_setting(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT data FROM app_settings WHERE key = ?", (key,)).fetchone()
+        return row["data"] if row else None
+
+    def save_setting(self, key: str, data: str) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO app_settings (key, data, updated_at) VALUES (?, ?, ?)",
+                          (key, data, time.time()))
+
     # --- jaquettes ---
     def get_cover(self, h: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM covers WHERE hash = ?", (h,)).fetchone()
@@ -285,7 +325,7 @@ class Database:
     def clear(self) -> None:
         """Vide le cache (tests)."""
         self.conn.executescript("DELETE FROM books; DELETE FROM searches; DELETE FROM covers;"
-                                " DELETE FROM web_links; DELETE FROM link_profiles;")
+                                " DELETE FROM web_links; DELETE FROM link_profiles; DELETE FROM app_settings;")
         self.seed_profiles()
 
     def close(self) -> None:

@@ -19,11 +19,11 @@ Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur,
 
 Sur la page d'un livre, les boutons **Ebook** et **Audiobook** lancent une recherche web via une instance **SearXNG** privée (service `searxng` du `docker-compose.yml`, non exposé) : titre + auteur + « ebook epub » ou « livre audio ». Les liens trouvés (librairies, plateformes de livres audio, bibliothèques…) s'affichent sous la fiche et sont mis en cache 3 jours.
 
-## Téléchargement des contenus libres (yt-dlp)
+## Téléchargement des liens vidéo / audio (yt-dlp)
 
-À côté de chaque lien YouTube, Dailymotion, Vimeo, SoundCloud ou archive.org (LibriVox), l'app vérifie la **licence déclarée par la source**. Un bouton **⬇ Télécharger** n'apparaît que pour les contenus sous licence **Creative Commons** ou dans le **domaine public** : le serveur récupère alors la meilleure piste audio disponible avec [yt-dlp](https://github.com/yt-dlp/yt-dlp) (sans réencodage), puis l'app propose le fichier. Un livre en plusieurs chapitres (archive.org) est livré en `.zip`. Les autres liens restent de simples liens.
+À côté de chaque lien YouTube, Dailymotion, Vimeo, SoundCloud ou archive.org (LibriVox), l'app propose un bouton **⬇ Télécharger** : le serveur récupère la meilleure piste audio disponible avec [yt-dlp](https://github.com/yt-dlp/yt-dlp), la convertit en **MP3** avec ffmpeg (un fichier déjà en MP3, comme chez LibriVox, n'est pas réencodé), puis l'app propose le fichier. Un livre en plusieurs chapitres (archive.org) est livré en `.zip` de MP3. Un fichier préparé dans un autre format avant cette conversion est refait à la demande suivante. Les liens des autres sites restent de simples liens.
 
-La licence est celle indiquée par la personne qui a publié le contenu. Les fichiers sont gardés dans le volume `/data/downloads` : 30 jours après la dernière demande, et dans la limite de 10 Go (les plus anciens sont supprimés). YouTube change souvent : reconstruire l'image régulièrement met yt-dlp à jour.
+La **licence déclarée par la source** (Creative Commons, domaine public, licence standard YouTube…) est affichée à côté du bouton ; elle ne conditionne pas le téléchargement. L'administration peut l'exiger (*Téléchargements → Licences*). Les fichiers sont gardés dans le volume `/data/downloads` : 30 jours après la dernière demande, et dans la limite de 10 Go (les plus anciens sont supprimés). YouTube change souvent : reconstruire l'image régulièrement met yt-dlp à jour.
 
 ## Administration (`/admin/`)
 
@@ -35,6 +35,8 @@ L'administration (protégée par `ADMIN_PASSWORD`) gère les **types de recherch
 - **sites autorisés** (si la liste est remplie, seuls ces sites sont affichés), **sites mis en avant** (affichés en premier) et **sites exclus** ;
 - **durée minimale** : un résultat plus court (extrait, bande-annonce) est masqué ; la durée vient des vidéos (catégorie `videos`) ou du texte de la page (« Durée : 11 h 02 min ») ;
 - bouton **Tester** : exécute le type (même non enregistré) sur un livre et montre chaque requête envoyée et les liens retenus.
+
+**Licences** (section *Téléchargements*) : la licence déclarée par la source est reconnue (domaine public, CC0, CC BY, CC BY-SA, CC BY-ND, CC BY-NC, CC BY-NC-SA, CC BY-NC-ND, Licence Art Libre ; toutes reconnues par défaut) et affichée à côté du bouton ⬇ Télécharger, sans condition. Une option **Ne proposer le téléchargement que pour les licences acceptées** (décochée par défaut) permet de restreindre le bouton aux licences cochées. Des **synonymes** servent à reconnaître une licence libre écrite autrement par une source, et d'autres licences libres (GNU FDL, Licence Ouverte…) peuvent être **ajoutées** : un nom et les textes qui les désignent dans la licence déclarée par la source. La page liste aussi les **licences rencontrées** dans les liens vérifiés et le verdict de chacune. Un changement s'applique aussitôt, y compris aux liens déjà vérifiés. Les licences non libres (tous droits réservés, licence standard YouTube) ne sont jamais reconnues comme licences libres.
 
 Les types Ebook et Audiobook sont créés par défaut. Modifier un type invalide son cache. Sans `ADMIN_PASSWORD`, l'administration est désactivée.
 
@@ -115,8 +117,8 @@ La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derri�
 | GET | `/api/books/{id}/links/{type}` | liens web du type (`ebook`, `audiobook`…) via SearXNG |
 | GET/PUT/DELETE | `/api/admin/profiles[/{type}]` | gestion des types (en-tête `Authorization: Bearer <ADMIN_PASSWORD>`) |
 | POST | `/api/admin/test` | essai d'un type sur un livre : `{book_id, lang, profile}` |
-| GET | `/api/media/check?url=…` | licence d'un lien : `allowed` si Creative Commons / domaine public |
-| POST | `/api/downloads` | `{url}` : prépare le téléchargement (403 sans licence libre) |
+| GET | `/api/media/check?url=…` | contrôle d'un lien : site pris en charge, licence déclarée (`license`, `license_key` pour l'affichage) |
+| POST | `/api/downloads` | `{url}` : prépare le téléchargement (403 si le réglage des licences le refuse) |
 | GET | `/api/downloads/{id}` · `/api/downloads/{id}/file` | avancement · fichier |
 | GET | `/api/covers/{hash}-{l\|s}.webp` | jaquette compressée (l = 600 px, s = vignette 220 px) |
 | GET | `/api/stats` | contenu du cache serveur |
@@ -136,7 +138,7 @@ Si une source tombe, l'autre répond quand même (`errors` dans la réponse).
 | `SEARXNG_URL` | — | URL de SearXNG (fixée à `http://searxng:8080` par le compose) ; sans elle, les boutons Ebook / Audiobook sont désactivés |
 | `CONTACT` | — | E-mail ou URL de contact transmis aux sources (User-Agent). Obligatoire pour activer Wikipédia |
 | `ADMIN_PASSWORD` | — | Mot de passe de l'administration `/admin/` (vide = désactivée). Choisir un mot de passe long, et servir le site en HTTPS |
-| `DOWNLOADS_ENABLED` | `true` | Téléchargement des contenus sous licence libre |
+| `DOWNLOADS_ENABLED` | `true` | Téléchargement des liens vidéo / audio (yt-dlp) |
 | `DOWNLOADS_MAX_GB` | `10` | Place disque maximale des fichiers téléchargés |
 | `DOWNLOADS_KEEP_DAYS` | `30` | Durée de conservation après la dernière demande |
 | `DOWNLOAD_MAX_FILE_MB` | `2048` | Taille maximale d'un fichier |

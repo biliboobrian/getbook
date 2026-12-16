@@ -1,3 +1,4 @@
+import json
 import shutil
 import time
 
@@ -6,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import main
+from app.licenses import DEFAULT_POLICY
 from app.main import app
 from app.utils import clean_text, isbn10_to_13, looks_like_isbn
 
@@ -121,6 +123,8 @@ def client():
         c = TestClient(app)
         c.__enter__()
         app.state.db.clear()
+        app.state.downloads.policy = DEFAULT_POLICY
+        app.state.db.conn.execute("DELETE FROM media_probes")
         shutil.rmtree(app.state.covers.dir, ignore_errors=True)
         app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler_factory(**kw)))
         return c
@@ -310,6 +314,68 @@ def test_cover_candidates_order():
         "https://books.google.com/books/content?vid=ISBN9782221243626&printsec=frontcover&img=1&zoom=1",
     ]
     assert cover_urls(Book(id="y", title="t", isbn_13="9790000000001")) == []  # ISMN ignoré
+    # sans ISBN : la même œuvre cherchée sur Open Library par titre principal + nom de l'auteur
+    assert cover_urls(Book(id="z", title="Le corbeau : poème", authors=["Edgar Allan Poe"])) == [
+        "https://openlibrary.org/search.json?title=Le+corbeau&author=poe&limit=5&fields=title%2Cauthor_name%2Ccover_i"]
+    assert "author=hugo" in cover_urls(Book(id="v", title="Les Contemplations", authors=["Hugo, Victor"]))[0]
+    assert cover_urls(Book(id="w", title="Victor Hugo")) == []  # titre seul : trop ambigu
+    assert "title=Ce+tremblement&" in cover_urls(Book(id="u", title='"Ce trembleme[n]t"', authors=["Jean Gaudibert"]))[0]
+
+
+def test_cover_title_match():
+    from app.covers import pick_cover
+    docs = [{"title": "Le Corbeau et autres poèmes", "author_name": ["Edgar Allan Poe"], "cover_i": 1},
+            {"title": "Le corbeau", "author_name": ["Jean Dupont"], "cover_i": 2},
+            {"title": "Le Corbeau", "author_name": ["Edgar Allan Poe"], "cover_i": 3}]
+    assert pick_cover(docs, "Le corbeau", "poe") == 3  # même titre ET même auteur
+    assert pick_cover(docs[:2], "Le corbeau", "poe") is None  # mieux vaut aucune qu'une fausse
+    assert pick_cover([{"title": "Le Corbeau", "author_name": ["Poe"]}], "Le corbeau", "poe") is None  # sans image
+
+
+def test_cover_by_isbn_uses_edition_record(client):
+    """Jaquette Open Library par ISBN : identifiant lu dans la notice de l'édition puis image
+    par identifiant (l'accès par ISBN de covers.openlibrary.org est limité et finit refusé)."""
+    png = _png()
+    seen = []
+
+    def handler(req):
+        seen.append(f"{req.url.host}{req.url.path}")
+        if req.url.host == "openlibrary.org" and req.url.path == "/isbn/9782070360024.json":
+            return httpx.Response(200, json={"covers": [-1, 555]})
+        if req.url.host == "covers.openlibrary.org" and req.url.path == "/b/id/555-L.jpg":
+            return httpx.Response(200, content=png, headers={"content-type": "image/jpeg"})
+        if req.url.host in ("covers.openlibrary.org", "books.google.com"):
+            return httpx.Response(404)
+        return handler_factory()(req)
+
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    book = next(b for b in c.get("/api/books", params={"q": "camus"}).json()["books"] if b["isbn_13"] == "9782070360024")
+    assert c.get(book["cover_url"]).status_code == 200
+    assert not any("/b/isbn/" in u for u in seen)
+
+
+def test_cover_found_by_title_for_book_without_isbn(client):
+    from app.models import Book
+    png = _png()
+
+    def handler(req):
+        if req.url.path == "/search.json" and req.url.params.get("title") == "Le corbeau":
+            assert req.url.params["author"] == "poe"
+            return httpx.Response(200, json={"docs": [
+                {"title": "Le Corbeau", "author_name": ["Edgar Allan Poe"], "cover_i": 99}]})
+        if req.url.host == "covers.openlibrary.org" and req.url.path == "/b/id/99-L.jpg":
+            return httpx.Response(200, content=png, headers={"content-type": "image/jpeg"})
+        return handler_factory()(req)
+
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    from app.covers import localize
+    db = app.state.db
+    book = Book(id="bnf-x", title="Le corbeau", authors=["Edgar Allan Poe"], sources=["bnf"])
+    missing = db.register_covers([book])
+    url = localize(book, missing).cover_url
+    assert url and c.get(url).status_code == 200
 
 
 def test_wikipedia_summary():
@@ -492,6 +558,8 @@ def test_google_placeholder_skipped_for_next_candidate(client):
             return httpx.Response(200, content=placeholder, headers={"content-type": "image/png"})
         if req.url.host == "books.google.com":  # jaquette de la source (API) : 404
             return httpx.Response(404)
+        if req.url.host == "openlibrary.org" and req.url.path.startswith("/isbn/"):
+            return httpx.Response(200, json={"covers": [7]})
         if req.url.host == "covers.openlibrary.org":
             hosts.append("openlibrary")
             return httpx.Response(200, content=png, headers={"content-type": "image/jpeg"})
@@ -764,7 +832,8 @@ def fake_ytdlp(monkeypatch, meta: dict, files: dict[str, bytes] | None = None):
 
     def fetch(url, target, cache_dir, max_bytes, on_progress):
         on_progress(0.5)
-        for name, data in (files or {"Titre.opus": b"audio" * 100}).items():
+        on_progress(0.5, "convert")
+        for name, data in (files or {"Titre.mp3": b"audio" * 100}).items():
             (target / name).write_bytes(data)
 
     monkeypatch.setattr(downloads, "probe", probe)
@@ -782,29 +851,59 @@ def wait_done(c, jid):
 
 
 def test_license_rules():
-    from app.downloads import is_free, is_media_url
-    assert is_free("Creative Commons Attribution license (reuse allowed)")
-    assert is_free("http://creativecommons.org/publicdomain/mark/1.0/")
-    assert is_free("cc-by-nc") and is_free("no-rights-reserved")
-    assert not is_free(None) and not is_free("all-rights-reserved") and not is_free("Standard YouTube License")
+    from app.downloads import is_media_url
+    from app.licenses import detect
+    assert detect("Creative Commons Attribution license (reuse allowed)") == "cc-by"
+    assert detect("http://creativecommons.org/publicdomain/mark/1.0/") == "pd"
+    assert detect("https://creativecommons.org/publicdomain/zero/1.0/") == "cc0"
+    assert detect("https://creativecommons.org/licenses/by-nc-sa/3.0/") == "cc-by-nc-sa"
+    assert detect("by-nd") == "cc-by-nd" and detect("cc-by-nc") == "cc-by-nc"
+    assert detect("no-rights-reserved") == "pd" and detect("Licence Art Libre 1.3") == "lal"
+    for text in (None, "", "all-rights-reserved", "Standard YouTube License", "Copyright Creative Commons"):
+        assert detect(text) is None
+    from app.licenses import LicensePolicy
+    strict = LicensePolicy(rules=[], require_license=True)
+    allowed, reason = strict.verdict("cc-by-nc")
+    assert allowed and reason is None
+    assert strict.verdict(None) == (False, "licence non indiquée par la source")
+    assert DEFAULT_POLICY.verdict(None) == (True, None)  # aucune restriction par défaut
     assert is_media_url("https://m.youtube.com/watch?v=x") and is_media_url("https://archive.org/details/x")
     assert not is_media_url("https://www.fnac.com/a1") and not is_media_url("file:///etc/passwd")
     assert not is_media_url("https://youtube.com.evil.example/x")
 
 
-def test_download_refused_without_free_license(client, monkeypatch):
+def test_download_without_declared_license(client, monkeypatch):
+    """Pas de licence déclarée : le bouton reste proposé (aucune restriction par défaut)."""
     c = client()
     probes = fake_ytdlp(monkeypatch, {"license": None})
     url = "https://www.youtube.com/watch?v=nonlibre"
     check = c.get("/api/media/check", params={"url": url}).json()
-    assert check["allowed"] is False and "licence" in check["reason"]
-    assert c.post("/api/downloads", json={"url": url}).status_code == 403
+    assert check["allowed"] is True and check["reason"] is None
+    assert check["license"] is None and check["license_key"] is None
+    job = c.post("/api/downloads", json={"url": url}).json()
+    assert wait_done(c, job["id"])["status"] == "done"
     c.get("/api/media/check", params={"url": url})
     assert len(probes) == 1  # contrôle en cache
     # autre site : refusé sans même interroger yt-dlp
     assert c.get("/api/media/check", params={"url": "https://www.fnac.com/x"}).json()["allowed"] is False
     assert c.post("/api/downloads", json={"url": "https://www.fnac.com/x"}).status_code == 422
     assert len(probes) == 1
+
+
+def test_download_restricted_to_free_licenses(client, monkeypatch):
+    """Réglage d'administration : le bouton peut être limité aux licences acceptées."""
+    c = client()
+    monkeypatch.setattr(main.settings, "admin_password", "secret")
+    fake_ytdlp(monkeypatch, {"license": "Standard YouTube License"})
+    url = "https://www.youtube.com/watch?v=standard"
+    assert c.get("/api/media/check", params={"url": url}).json()["allowed"] is True
+    data = c.put("/api/admin/licenses", headers=ADMIN, json={"rules": [], "require_license": True}).json()
+    assert data["require_license"] is True
+    check = c.get("/api/media/check", params={"url": url}).json()
+    assert check["allowed"] is False and "licence" in check["reason"]
+    # la licence déclarée reste affichée (aucune licence libre reconnue)
+    assert check["license"] == "Standard YouTube License" and check["license_key"] is None
+    assert c.post("/api/downloads", json={"url": url}).status_code == 403
 
 
 def test_download_creative_commons(client, monkeypatch):
@@ -814,11 +913,31 @@ def test_download_creative_commons(client, monkeypatch):
     assert c.get("/api/media/check", params={"url": url}).json()["allowed"] is True
     job = c.post("/api/downloads", json={"url": url}).json()
     done = wait_done(c, job["id"])
-    assert done["status"] == "done" and done["filename"] == "Titre.opus" and done["size"] == 500
+    assert done["status"] == "done" and done["filename"] == "Titre.mp3" and done["size"] == 500
+    assert done["format"] == "mp3" and done["phase"] is None
     r = c.get(f"/api/downloads/{job['id']}/file")
     assert r.status_code == 200 and r.content == b"audio" * 100
-    assert "attachment" in r.headers["content-disposition"]
+    assert "attachment" in r.headers["content-disposition"] and r.headers["content-type"] == "audio/mpeg"
     assert c.post("/api/downloads", json={"url": url}).json()["status"] == "done"  # déjà prêt
+
+
+def test_download_redone_when_not_mp3(client, monkeypatch):
+    """Un fichier préparé avant la conversion MP3 (ex. .m4a) est refait à la demande suivante."""
+    from app.downloads import job_id
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": "Creative Commons Attribution license (reuse allowed)"})
+    url = "https://www.youtube.com/watch?v=ancien"
+    jid = job_id(url)
+    downloader = c.app.state.downloads
+    (downloader.dir / jid).mkdir(parents=True)
+    (downloader.dir / jid / "Titre.m4a").write_bytes(b"old")
+    old = {"id": jid, "url": url, "status": "done", "filename": "Titre.m4a", "size": 3}
+    downloader.db.conn.execute("INSERT INTO downloads (id, data, accessed_at) VALUES (?, ?, ?)",
+                               (jid, json.dumps(old), time.time()))
+    assert c.post("/api/downloads", json={"url": url}).json()["status"] == "queued"
+    done = wait_done(c, jid)
+    assert done["filename"] == "Titre.mp3" and done["format"] == "mp3"
+    assert not (downloader.dir / jid / "Titre.m4a").exists()
 
 
 def test_download_archive_chapters_zipped(client, monkeypatch):
@@ -833,6 +952,120 @@ def test_download_archive_chapters_zipped(client, monkeypatch):
     assert done["filename"] == "Les Misérables.zip"
     z = zipfile.ZipFile(io.BytesIO(c.get(f"/api/downloads/{job['id']}/file").content))
     assert z.namelist() == ["001 - Chapitre 1.mp3", "002 - Chapitre 2.mp3"]
+
+
+def test_download_tracks_playable(client, monkeypatch):
+    """Chaque chapitre de l'archive s'écoute dans l'app, avec avance rapide (Range)."""
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": "http://creativecommons.org/publicdomain/mark/1.0/", "playlist": True,
+                             "extractor": "ArchiveOrg", "title": "Livre"},
+               files={"001 - Un.mp3": b"0123456789", "002 - Deux.mp3": b"abcdefghij" * 3})
+    job = c.post("/api/downloads", json={"url": "https://archive.org/details/livre_librivox"}).json()
+    wait_done(c, job["id"])
+    base = f"/api/downloads/{job['id']}/tracks"
+    assert c.get(base).json() == [{"index": 0, "name": "001 - Un.mp3", "size": 10},
+                                  {"index": 1, "name": "002 - Deux.mp3", "size": 30}]
+    r = c.get(f"{base}/1")
+    assert r.status_code == 200 and r.content == b"abcdefghij" * 3 and r.headers["content-type"] == "audio/mpeg"
+    r = c.get(f"{base}/1", headers={"Range": "bytes=5-9"})
+    assert r.status_code == 206 and r.content == b"fghij" and r.headers["content-range"] == "bytes 5-9/30"
+    r = c.get(f"{base}/0", headers={"Range": "bytes=-3"})
+    assert r.status_code == 206 and r.content == b"789"
+    assert c.get(f"{base}/0", headers={"Range": "bytes=50-"}).status_code == 416
+    assert c.get(f"{base}/2").status_code == 404
+    assert c.get("/api/downloads/00000000000000000000/tracks").status_code == 404
+
+
+def test_download_single_track(client, monkeypatch):
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": "Creative Commons Attribution license (reuse allowed)"})
+    job = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=piste"}).json()
+    wait_done(c, job["id"])
+    assert c.get(f"/api/downloads/{job['id']}/tracks").json() == [{"index": 0, "name": "Titre.mp3", "size": 500}]
+    r = c.get(f"/api/downloads/{job['id']}/tracks/0", headers={"Range": "bytes=0-4"})
+    assert r.status_code == 206 and r.content == b"audio"
+
+
+def test_admin_licenses(client, monkeypatch):
+    c = client()
+    monkeypatch.setattr(main.settings, "admin_password", "secret")
+    fake_ytdlp(monkeypatch, {"license": "cc-by-nc"})
+    url = "https://soundcloud.com/a/livre"
+    assert c.get("/api/media/check", params={"url": url}).json()["allowed"] is True
+    assert c.get("/api/admin/licenses").status_code == 401
+    data = c.get("/api/admin/licenses", headers=ADMIN).json()
+    assert [x["key"] for x in data["licenses"]][:3] == ["pd", "cc0", "cc-by"]
+    assert data["seen"] == [{"license": "cc-by-nc", "count": 1, "key": "cc-by-nc", "allowed": True,
+                             "reason": None, "example": url}]
+
+    # NC refusée : effet immédiat sur le lien déjà contrôlé (restriction activée)
+    rules = [{"key": "cc-by-nc", "enabled": False}]
+    data = c.put("/api/admin/licenses", headers=ADMIN, json={"rules": rules, "require_license": True}).json()
+    assert len(data["licenses"]) == 9 and data["seen"][0]["allowed"] is False
+    check = c.get("/api/media/check", params={"url": url}).json()
+    assert check["allowed"] is False and check["reason"] == "licence CC BY-NC non acceptée"
+    assert c.post("/api/downloads", json={"url": url}).status_code == 403
+
+    # synonyme : un texte inconnu ramené à une licence libre
+    fake_ytdlp(monkeypatch, {"license": "Gemeinfrei"})
+    url2 = "https://archive.org/details/x"
+    assert c.get("/api/media/check", params={"url": url2}).json()["allowed"] is False
+    c.put("/api/admin/licenses", headers=ADMIN,
+          json={"rules": [{"key": "pd", "markers": ["  GEMEINFREI "]}], "require_license": True})
+    assert c.get("/api/media/check", params={"url": url2}).json()["allowed"] is True
+
+    # jamais de licence non libre ni de synonyme vide / trop large
+    for marker in ("All rights reserved", "Standard YouTube License", "youtube", "license", "cc"):
+        r = c.put("/api/admin/licenses", headers=ADMIN, json={"rules": [{"key": "pd", "markers": [marker]}]})
+        assert r.status_code == 422, marker
+    assert c.put("/api/admin/licenses", headers=ADMIN,
+                 json={"rules": [{"key": "tous-droits", "enabled": True}]}).status_code == 422
+    fake_ytdlp(monkeypatch, {"license": "all-rights-reserved"})
+    assert c.get("/api/media/check", params={"url": "https://soundcloud.com/a/b"}).json()["allowed"] is False
+
+
+def test_admin_custom_license(client, monkeypatch):
+    c = client()
+    monkeypatch.setattr(main.settings, "admin_password", "secret")
+    fake_ytdlp(monkeypatch, {"license": "GNU Free Documentation License 1.3"})
+    url = "https://archive.org/details/gfdl"
+    # restriction activée : une licence inconnue n'est pas acceptée
+    c.put("/api/admin/licenses", headers=ADMIN, json={"rules": [], "require_license": True})
+    assert c.get("/api/media/check", params={"url": url}).json()["allowed"] is False
+
+    fdl = {"key": "gnu-fdl", "custom": True, "label": "GNU FDL", "description": "documentation libre",
+           "markers": ["GNU Free Documentation License"]}
+    data = c.put("/api/admin/licenses", headers=ADMIN,
+                 json={"rules": [fdl], "require_license": True}).json()
+    assert data["licenses"][-1] == fdl | {"enabled": True, "markers": ["gnu free documentation license"]}
+    assert data["seen"][0]["key"] == "gnu-fdl" and data["seen"][0]["allowed"] is True
+    assert c.get("/api/media/check", params={"url": url}).json()["allowed"] is True
+    # gardée au redémarrage
+    assert c.get("/api/admin/licenses", headers=ADMIN).json()["licenses"][-1]["label"] == "GNU FDL"
+
+    data = c.put("/api/admin/licenses", headers=ADMIN,
+                 json={"rules": [fdl | {"enabled": False}], "require_license": True}).json()
+    check = c.get("/api/media/check", params={"url": url}).json()
+    assert check["allowed"] is False and check["reason"] == "licence GNU FDL non acceptée"
+    data = c.put("/api/admin/licenses", headers=ADMIN, json={"rules": []}).json()  # supprimée
+    assert len(data["licenses"]) == 9
+
+    bad = [
+        fdl | {"markers": []},                                   # rien pour la reconnaître
+        fdl | {"label": " "},                                    # sans nom
+        fdl | {"key": "cc-by"},                                  # clé d'une licence connue
+        fdl | {"label": "Tous droits réservés"},                 # non libre
+        fdl | {"markers": ["Standard YouTube License"]},
+        fdl | {"key": "Pas Valide"},
+    ]
+    for rule in bad:
+        assert c.put("/api/admin/licenses", headers=ADMIN, json={"rules": [rule]}).status_code == 422, rule
+    assert c.put("/api/admin/licenses", headers=ADMIN, json={"rules": [fdl, fdl]}).status_code == 422
+    # une licence non libre déclarée par la source reste refusée, même si un texte correspond
+    c.put("/api/admin/licenses", headers=ADMIN,
+          json={"rules": [fdl | {"markers": ["documentation"]}], "require_license": True})
+    fake_ytdlp(monkeypatch, {"license": "Documentation - all rights reserved"})
+    assert c.get("/api/media/check", params={"url": "https://archive.org/details/x2"}).json()["allowed"] is False
 
 
 def test_youtube_playlist_refused(client, monkeypatch):
