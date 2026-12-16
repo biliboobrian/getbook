@@ -1,11 +1,12 @@
 // Bibliothèque d'écoute : les livres audio du serveur (communs à tous les appareils),
 // avec, gardées sur cet appareil, la position d'écoute et la liste des pistes.
-import type { BookRef, DownloadJob, Track } from './api'
+import { sourceThumbnail, type BookRef, type DownloadJob, type Track } from './api'
 
 export type LibraryBook = BookRef
 
 export interface LibraryItem {
   id: string // identifiant du téléchargement sur le serveur
+  url?: string // lien d'origine (vignette de la source à défaut de jaquette)
   title: string
   uploader: string | null
   filename: string
@@ -67,7 +68,7 @@ export function addToLibrary(job: DownloadJob, book: LibraryBook | null): Librar
     return known
   }
   const item: LibraryItem = {
-    id: job.id, title: job.title ?? job.filename ?? 'Sans titre', uploader: job.uploader,
+    id: job.id, url: job.url, title: job.title ?? job.filename ?? 'Sans titre', uploader: job.uploader,
     filename: job.filename ?? '', size: job.size, book, addedAt: Date.now(),
   }
   write([item, ...items])
@@ -100,6 +101,7 @@ export function syncLibrary(jobs: DownloadJob[]): void {
     return {
       ...known,
       id: job.id,
+      url: job.url,
       title: job.title ?? job.filename ?? 'Sans titre',
       uploader: job.uploader,
       filename: job.filename ?? '',
@@ -114,6 +116,11 @@ export function syncLibrary(jobs: DownloadJob[]): void {
 
 export function removeFromLibrary(id: string): void {
   write(read().filter((i) => i.id !== id))
+}
+
+/** Image d'un livre de la bibliothèque : jaquette du livre, sinon vignette de la source. */
+export function itemArt(item: LibraryItem): string | null {
+  return item.book?.cover ?? sourceThumbnail(item.url)
 }
 
 /** Part écoutée (0..1), d'après la piste en cours et le nombre de pistes. */

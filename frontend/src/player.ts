@@ -2,7 +2,7 @@
 // en plein écran (mobile). Reprise à la dernière position, chapitres, vitesse, écran verrouillé.
 import { ApiError, downloadTracks, trackUrl, type Track } from './api'
 import { icon } from './icons'
-import { libraryItem, updateItem, type LibraryItem } from './library'
+import { itemArt, libraryItem, updateItem, type LibraryItem } from './library'
 import { artwork, clock, el, iconButton, toast, trackTitle } from './ui'
 
 const SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2]
@@ -181,7 +181,7 @@ function trackName(n: number): string {
 function drawNow(): void {
   if (!item) return
   const book = item.book
-  artBox.replaceChildren(artwork(book?.cover ?? null, book?.title ?? item.title, 'pl-cover', true))
+  artBox.replaceChildren(artwork(itemArt(item), book?.title ?? item.title, 'pl-cover', true))
   titleEl.textContent = tracks.length > 1 ? trackName(index) : (book?.title ?? item.title)
   subEl.textContent = tracks.length > 1
     ? `${book?.title ?? item.title} · chapitre ${index + 1}/${tracks.length}`
@@ -241,7 +241,7 @@ function expand(open: boolean): void {
 // ---------- écran verrouillé, casque, touches multimédia ----------
 function mediaSession(): void {
   if (!('mediaSession' in navigator) || !item) return
-  const cover = item.book?.cover
+  const cover = itemArt(item)
   navigator.mediaSession.metadata = new MediaMetadata({
     title: trackName(index),
     artist: item.book?.authors.join(', ') || item.uploader || '',

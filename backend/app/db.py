@@ -116,6 +116,9 @@ def cover_urls(book: Book) -> list[str]:
     return list(dict.fromkeys(u for u in urls if u and u.startswith("http")))
 
 
+LONG_MISSING = 3600  # jaquette introuvable pour plus d'une heure : plus proposée
+
+
 def cover_hash(urls: list[str]) -> str:
     return hashlib.sha1("|".join(urls).encode()).hexdigest()[:24]
 
@@ -195,7 +198,8 @@ class Database:
     def register_covers(self, books: list[Book]) -> set[str]:
         """Garantit que chaque jaquette annoncée est connue (ex. fiches servies depuis
         le cache après un changement des fournisseurs de jaquettes). Renvoie les jaquettes
-        connues comme introuvables (pas de nouvel essai avant retry_at)."""
+        connues comme introuvables pour longtemps ; après un échec temporaire (source en
+        pause, nouvel essai sous peu), l'adresse reste proposée pour que l'app réessaie."""
         now = time.time()
         self._tx(lambda: [self._register_cover(b, now) for b in books])
         hashes = list({cover_hash(urls) for b in books if (urls := cover_urls(b))})
@@ -204,7 +208,7 @@ class Database:
             chunk = hashes[i:i + 500]
             missing.update(r[0] for r in self.conn.execute(
                 f"SELECT hash FROM covers WHERE status = 'missing' AND retry_at > ? "
-                f"AND hash IN ({','.join('?' * len(chunk))})", (now, *chunk)))
+                f"AND hash IN ({','.join('?' * len(chunk))})", (now + LONG_MISSING, *chunk)))
         return missing
 
     def save_books(self, books: list[Book], detail: bool = False) -> list[Book]:

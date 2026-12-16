@@ -514,7 +514,8 @@ def test_missing_cover_not_refetched(client):
     c = client()
     app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     url = c.get("/api/books", params={"q": "camus"}).json()["books"][0]["cover_url"]
-    assert c.get(url).status_code == 404
+    r = c.get(url)
+    assert r.status_code == 404 and r.headers["cache-control"] == "no-store"  # pas gardée par le navigateur
     n = len(calls)  # une tentative par URL candidate (grande, vignette)
     assert c.get(url).status_code == 404
     assert len(calls) == n  # pas de nouvel essai avant le délai
@@ -522,6 +523,35 @@ def test_missing_cover_not_refetched(client):
     # la fiche ne pointe plus vers une jaquette connue comme introuvable
     first = c.get("/api/books", params={"q": "camus"}).json()["books"][0]
     assert first["cover_url"] is None and first["thumbnail_url"] is None
+
+
+def test_cover_kept_after_temporary_failure(client):
+    """Source momentanément indisponible : la fiche garde l'adresse de la jaquette,
+    l'app la redemande et l'obtient dès que la source répond de nouveau."""
+    from app import covers
+    covers._throttles.clear()
+    png = _png()
+    state = {"down": True}
+
+    def handler(req):
+        if req.url.host in ("books.google.com", "covers.openlibrary.org", "openlibrary.org") and req.url.path != "/search.json":
+            if state["down"]:
+                return httpx.Response(503)
+            if req.url.host == "books.google.com":
+                return httpx.Response(200, content=png, headers={"content-type": "image/png"})
+            return httpx.Response(404)
+        return handler_factory()(req)
+
+    c = client()
+    app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    url = c.get("/api/books", params={"q": "camus"}).json()["books"][0]["cover_url"]
+    assert c.get(url).status_code == 404
+    again = c.get("/api/books", params={"q": "camus"}).json()["books"][0]
+    assert again["cover_url"] == url  # toujours proposée (nouvel essai sous peu)
+    state["down"] = False
+    covers._throttles.clear()  # fin de la pause de la source
+    app.state.db.conn.execute("UPDATE covers SET retry_at = 0")  # délai de nouvel essai écoulé
+    assert c.get(url).status_code == 200
 
 
 def test_stats(client):
@@ -1041,6 +1071,19 @@ def test_downloads_listed_for_library(client, monkeypatch):
     import shutil
     shutil.rmtree(app.state.downloads.dir / a["id"])
     assert [j["id"] for j in c.get("/api/downloads").json()] == [b["id"]]
+
+
+def test_download_book_attached_later(client, monkeypatch):
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": "Creative Commons Attribution license (reuse allowed)"})
+    job = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=sans-livre"}).json()
+    wait_done(c, job["id"])
+    book = {"key": "9782221243626", "title": "Les évadées", "authors": ["Marc Lévy"], "cover": None}
+    other = book | {"key": "123", "title": "Autre"}
+    assert c.put(f"/api/downloads/{job['id']}/book", json=book).json()["book"] == book
+    assert c.put(f"/api/downloads/{job['id']}/book", json=other).json()["book"] == book  # le premier est gardé
+    assert c.get("/api/downloads").json()[0]["book"] == book
+    assert c.put("/api/downloads/00000000000000000000/book", json=book).status_code == 404
 
 
 def test_download_single_track(client, monkeypatch):

@@ -378,6 +378,17 @@ async def start_download(request: Request, body: DownloadRequest) -> DownloadJob
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
+@app.put("/api/downloads/{jid}/book", response_model=DownloadJob)
+async def download_book(request: Request, jid: Annotated[str, PathParam(pattern=r"^[0-9a-f]{20}$")],
+                        book: BookRef) -> DownloadJob:
+    """Livre d'origine d'un fichier préparé sans (ex. avant cette fonction) : jaquette et
+    page du livre dans la bibliothèque."""
+    job = await _downloader(request).attach_book(jid, book)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Téléchargement inconnu")
+    return job
+
+
 @app.get("/api/downloads/{jid}", response_model=DownloadJob)
 async def download_status(request: Request, jid: Annotated[str, PathParam(pattern=r"^[0-9a-f]{20}$")]) -> DownloadJob:
     job = await _downloader(request).get(jid)
@@ -476,7 +487,8 @@ async def cover(
     h, size = name[:24], name[25]
     path = await request.app.state.covers.get(request.app.state.http, h, size)
     if path is None:
-        return Response(status_code=404, headers={"Cache-Control": "public, max-age=3600"})
+        # pas gardé par le navigateur : la jaquette peut être trouvée au prochain essai
+        return Response(status_code=404, headers={"Cache-Control": "no-store"})
     return FileResponse(path, media_type="image/webp",
                         headers={"Cache-Control": "public, max-age=31536000, immutable"})
 

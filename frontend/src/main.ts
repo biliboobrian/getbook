@@ -1,14 +1,14 @@
 import './style.css'
 import { registerSW } from 'virtual:pwa-register'
 import {
-  checkMedia, downloadFileUrl, downloadStatus, formatDuration, formatSize, isMediaUrl, listDownloads, shortLicense,
+  attachBook, checkMedia, downloadFileUrl, sourceThumbnail, downloadStatus, formatDuration, formatSize, isMediaUrl, listDownloads, shortLicense,
   startDownload, type DownloadJob, type MediaCheck,
   ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getLinks, recallBook, recentBooks, rememberBook,
   searchBooks, type Book, type LinkKind, type WebLinks,
 } from './api'
 import { icon, type IconName } from './icons'
 import {
-  addToLibrary, libraryItems, listened, onLibraryChange, syncLibrary, type LibraryBook, type LibraryItem,
+  addToLibrary, itemArt, libraryItems, listened, onLibraryChange, syncLibrary, type LibraryBook, type LibraryItem,
 } from './library'
 import { currentId, isPlaying, mountPlayer, onPlayerChange, playItem } from './player'
 import { artwork, clock, el, iconButton, toast, type Child } from './ui'
@@ -219,7 +219,7 @@ function shelf(title: string, items: HTMLElement[], action?: HTMLElement): HTMLE
 
 function resumeCard(item: LibraryItem): HTMLElement {
   const b = el('button', { type: 'button', className: 'resume' + (currentId() === item.id ? ' current' : '') },
-    artwork(item.book?.cover ?? null, item.book?.title ?? item.title, 'resume-art'),
+    artwork(itemArt(item), item.book?.title ?? item.title, 'resume-art'),
     el('span', { className: 'resume-text' },
       el('strong', {}, item.book?.title ?? item.title),
       el('small', {}, item.book?.authors.join(', ') || item.uploader || ''),
@@ -290,7 +290,7 @@ function preparingRow(job: DownloadJob): HTMLElement {
     : `${job.phase === 'convert' ? 'conversion audio' : 'téléchargement'} ${Math.round(p * 100)} %`
   return el('li', { className: 'track preparing' },
     el('span', { className: 'track-n' }, ring),
-    artwork(job.book?.cover ?? null, job.book?.title ?? job.title ?? '?', 'track-art'),
+    artwork(job.book?.cover ?? sourceThumbnail(job.url), job.book?.title ?? job.title ?? '?', 'track-art'),
     el('div', { className: 'track-main' },
       el('strong', {}, job.book?.title ?? job.title ?? 'Sans titre'),
       el('small', {}, [job.book?.authors.join(', '), job.book ? job.title : job.uploader].filter(Boolean).join(' · '))),
@@ -335,14 +335,16 @@ function libraryRow(item: LibraryItem, n: number): HTMLElement {
   const pos = item.position && !item.finished && (item.position.time > 0 || item.position.track > 0)
     ? (item.tracks && item.tracks.length > 1 ? `chapitre ${item.position.track + 1} · ` : '') + clock(item.position.time)
     : null
-  const title = el('strong', {}, item.book?.title ?? item.title)
-  const titleLink = item.book
-    ? el('a', { href: `/livre/${encodeURIComponent(item.book.key)}`, className: 'plain' }, title)
-    : title
-  if (titleLink instanceof HTMLAnchorElement) titleLink.setAttribute('data-link', '')
-  return el('li', { className: 'track' + (current ? ' current' : '') },
+  // la ligne ouvre la page du livre (sinon une recherche de son titre) ; les boutons gardent leur rôle
+  const target = item.book
+    ? `/livre/${encodeURIComponent(item.book.key)}`
+    : `/?${new URLSearchParams({ q: searchTitle(item.title), lang: state.lang || 'fr' })}`
+  const titleLink = el('a', { href: target, className: 'plain' }, el('strong', {}, item.book?.title ?? item.title))
+  titleLink.setAttribute('data-link', '')
+  const li = el('li', { className: 'track clickable' + (current ? ' current' : ''),
+    title: item.book ? 'Voir le livre' : 'Chercher ce livre' },
     el('span', { className: 'track-n' }, current ? icon(playing ? 'volume' : 'pause', 'icon eq') : String(n + 1)),
-    artwork(item.book?.cover ?? null, item.book?.title ?? item.title, 'track-art'),
+    artwork(itemArt(item), item.book?.title ?? item.title, 'track-art'),
     el('div', { className: 'track-main' },
       titleLink,
       el('small', {}, [item.book?.authors.join(', '), item.book ? item.title : item.uploader].filter(Boolean).join(' · ')),
@@ -350,6 +352,47 @@ function libraryRow(item: LibraryItem, n: number): HTMLElement {
         el('small', {}, item.finished ? 'terminé' : pos ? `reprise à ${pos}` : 'pas encore écouté'))),
     el('span', { className: 'track-dur' }, [chapters, item.size ? formatSize(item.size) : null].filter(Boolean).join(' · ')),
     el('div', { className: 'track-actions' }, play, save))
+  li.addEventListener('click', (e) => {
+    const hit = (e.target as HTMLElement).closest('button, a')
+    if (hit && hit !== titleLink) return // bouton lecture, enregistrer : leur propre action
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return // nouvel onglet : laisser faire
+    e.preventDefault()
+    e.stopPropagation()
+    navigate(target, { fromLibrary: true })
+  })
+  return li
+}
+
+const STOP = new Set(['les', 'des', 'une', 'the', 'and', 'aux', 'par', 'pour', 'dans', 'sur', 'avec', 'del', 'los', 'der', 'die', 'das'])
+function titleWords(text: string): string[] {
+  return text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .split(/[^a-z0-9]+/).filter((w) => w.length >= 3 && !STOP.has(w)).map((w) => w.replace(/s$/, ''))
+}
+
+/** Tous les mots porteurs du titre principal du livre figurent dans le titre du fichier. */
+function titleMatches(bookTitle: string, fileTitle: string): boolean {
+  const wanted = titleWords(bookTitle.split(/\s*(?:[:;.]\s|\s\/\s)/)[0])
+  const have = new Set(titleWords(fileTitle))
+  if (!wanted.length || !wanted.every((w) => have.has(w))) return false
+  // « partie 1 » ≠ « Partie 2 » : même titre principal, mais pas le même volume
+  const a = volume(bookTitle)
+  const b = volume(fileTitle)
+  return a === null || b === null || a === b
+}
+
+/** Numéro de partie / tome / volume / livre d'un titre, s'il y en a un. */
+function volume(title: string): number | null {
+  const m = title.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .match(/\b(?:partie|part|tome|volume|vol\.?|livre|book)\s*(\d+)/i)
+  return m ? Number(m[1]) : null
+}
+
+/** « Marc Levy - Les Évadées - Partie 2 | Livres Audio Gratuit Complet » → « Marc Levy - Les Évadées - Partie 2 » */
+function searchTitle(title: string): string {
+  return title.split('|')[0]
+    .replace(/\((official|full|complete)[^)]*\)/gi, '')
+    .replace(/\b(livres? audio|audio ?books?|gratuits?|complets?|lu par .*|full)\b/gi, '')
+    .replace(/[\s\-–:]+$/, '').replace(/\s{2,}/g, ' ').trim() || title
 }
 
 function refreshListening() {
@@ -426,8 +469,28 @@ function adoptServerJobs(jobs: DownloadJob[]) {
   for (const job of jobs) serverJobs.set(job.url, job)
   for (const [url, state] of media) {
     const job = serverJobs.get(url)
-    if (job && state.step !== 'job') follow(url, state.check, job)
+    if (!job) continue
+    if (state.step !== 'job') follow(url, state.check, job)
+    linkBook(url, job)
   }
+}
+
+// Fichier préparé sans livre connu (ex. avant cette fonction) trouvé sur la page d'un livre :
+// ce livre lui est associé (jaquette et page du livre dans la bibliothèque)
+const linking = new Set<string>()
+function linkBook(url: string, job: DownloadJob) {
+  const book = mediaBook.get(url)
+  if (job.book || !book || linking.has(job.id) || job.status !== 'done') return
+  // les résultats d'un livre contiennent souvent d'autres livres du même auteur :
+  // association seulement si le titre du livre se retrouve dans celui du fichier
+  if (!titleMatches(book.title, job.title ?? '')) return
+  linking.add(job.id)
+  attachBook(job.id, book)
+    .then((updated) => {
+      serverJobs.set(url, updated)
+      refreshServerLibrary()
+    })
+    .catch(() => linking.delete(job.id))
 }
 
 function follow(url: string, check: MediaCheck | undefined, job: DownloadJob) {
@@ -443,7 +506,10 @@ function mediaSlot(url: string, book: Book | null): HTMLElement | null {
   if (!media.has(url)) {
     media.set(url, { step: 'ready' })
     const job = serverJobs.get(url)
-    if (job) follow(url, undefined, job)
+    if (job) {
+      follow(url, undefined, job)
+      linkBook(url, job)
+    }
     checkQueue.push(url)
     pumpChecks()
   }
@@ -630,10 +696,12 @@ function row(label: string, value: Child): Node[] {
 function renderBook(book: Book, loading: boolean) {
   lastRender = { book, loading }
   document.title = `${book.title} — GetBook`
-  const fromSearch = (history.state as { fromSearch?: boolean } | null)?.fromSearch
-  const back = iconButton(icon('backArrow'), fromSearch ? 'Retour aux résultats' : 'Nouvelle recherche', 'icon-btn back')
+  const from = history.state as { fromSearch?: boolean; fromLibrary?: boolean } | null
+  const back = iconButton(icon('backArrow'),
+    from?.fromSearch ? 'Retour aux résultats' : from?.fromLibrary ? 'Retour à la bibliothèque' : 'Nouvelle recherche',
+    'icon-btn back')
   back.addEventListener('click', () => {
-    if (fromSearch) history.back()
+    if (from?.fromSearch || from?.fromLibrary) history.back()
     else navigate('/')
   })
 

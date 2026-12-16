@@ -404,6 +404,18 @@ class Downloader:
         if job.status == "done":
             await self.prune()
 
+    async def attach_book(self, jid: str, book: BookRef) -> DownloadJob | None:
+        """Associe le livre d'origine à un fichier préparé avant qu'il ne soit connu
+        (le premier livre trouvé est gardé)."""
+        job = await self.get(jid)
+        if job is None:
+            return None
+        if job.book is None:
+            job.book = book
+            await self.db.run(lambda: self.db.conn.execute(
+                "UPDATE downloads SET data = ? WHERE id = ?", (job.model_dump_json(), jid)))
+        return job
+
     async def all(self) -> list[DownloadJob]:
         """Téléchargements prêts ou en préparation, du plus récemment demandé au plus ancien
         (bibliothèque commune à tous les appareils)."""

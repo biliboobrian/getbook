@@ -252,6 +252,8 @@ a.plain { text-decoration: none; min-width: 0; display: grid; }
 .track-actions { display: flex; align-items: center; justify-content: flex-end; gap: 0.25rem; }
 .only-narrow { display: none; }
 .library .track { grid-template-columns: 2rem 56px minmax(0, 1fr) auto auto; }
+.track.clickable { cursor: pointer; }
+.track.clickable:hover .track-main strong { text-decoration: underline; }
 .track-art { width: 56px; height: 56px; object-fit: cover; border-radius: 6px; font-size: 1.4rem; }
 .track-progress { display: flex; align-items: center; gap: 0.6rem; margin-top: 0.25rem; }
 .track-progress .progress { width: min(180px, 40%); flex: none; }

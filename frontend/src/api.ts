@@ -209,6 +209,33 @@ export async function startDownload(url: string, book?: BookRef | null): Promise
   return res.json()
 }
 
+/** Associe le livre d'origine à un fichier préparé sans (le premier livre trouvé est gardé). */
+export async function attachBook(id: string, book: BookRef): Promise<DownloadJob> {
+  const res = await fetch(`${API_URL}/api/downloads/${id}/book`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(book),
+  })
+  if (!res.ok) throw new ApiError(res.status, `Erreur API (${res.status})`)
+  return res.json()
+}
+
+/** Vignette de la source (YouTube, archive.org), à défaut de jaquette du livre. */
+export function sourceThumbnail(url: string | undefined): string | null {
+  if (!url) return null
+  try {
+    const u = new URL(url)
+    const host = u.hostname.replace(/^(www|m|music)\./, '')
+    const yt = host === 'youtu.be' ? u.pathname.slice(1)
+      : host === 'youtube.com' ? u.searchParams.get('v') ?? u.pathname.match(/^\/(?:shorts|live)\/([\w-]+)/)?.[1]
+        : null
+    if (yt && /^[\w-]{6,20}$/.test(yt)) return `https://i.ytimg.com/vi/${yt}/hqdefault.jpg`
+    const ia = host === 'archive.org' ? u.pathname.match(/^\/details\/([^/]+)/)?.[1] : null
+    if (ia) return `https://archive.org/services/img/${encodeURIComponent(ia)}`
+  } catch {
+    /* adresse invalide */
+  }
+  return null
+}
+
 /** Tous les livres audio du serveur (prêts ou en préparation). */
 export function listDownloads(): Promise<DownloadJob[]> {
   return get('/api/downloads')

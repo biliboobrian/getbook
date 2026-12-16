@@ -60,6 +60,32 @@ export function artwork(src: string | null, title: string, className: string, ea
   if (!src) return placeholder()
   const img = el('img', { className, src, alt: '', loading: eager ? 'eager' : 'lazy', decoding: 'async' })
   img.referrerPolicy = 'no-referrer'
-  img.onerror = () => img.replaceWith(placeholder())
+  img.onerror = () => {
+    // jaquette pas (encore) disponible : visuel par défaut, puis nouveaux essais discrets ;
+    // le serveur peut la trouver un peu plus tard (source momentanément indisponible)
+    const shown = placeholder()
+    img.replaceWith(shown)
+    retryArtwork(img, shown, 0)
+  }
   return img
+}
+
+const ARTWORK_RETRIES = [15_000, 60_000, 240_000]
+
+function retryArtwork(img: HTMLImageElement, shown: HTMLElement, attempt: number): void {
+  if (attempt >= ARTWORK_RETRIES.length) return
+  window.setTimeout(() => {
+    if (!shown.isConnected) return // la page a changé
+    const probe = new Image()
+    probe.referrerPolicy = 'no-referrer'
+    probe.onload = () => {
+      if (!shown.isConnected) return
+      img.onerror = null
+      img.src = probe.src
+      img.loading = 'eager'
+      shown.replaceWith(img)
+    }
+    probe.onerror = () => retryArtwork(img, shown, attempt + 1)
+    probe.src = img.src
+  }, ARTWORK_RETRIES[attempt])
 }
