@@ -145,6 +145,7 @@ def client():
         app.state.downloads.policy = DEFAULT_POLICY
         app.state.db.conn.execute("DELETE FROM media_probes")
         app.state.db.conn.execute("DELETE FROM downloads")
+        app.state.db.conn.execute("DELETE FROM download_chapters")
         shutil.rmtree(app.state.downloads.dir, ignore_errors=True)
         shutil.rmtree(app.state.covers.dir, ignore_errors=True)
         app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler_factory(**kw)))
@@ -1378,3 +1379,74 @@ def test_admin_deletes_audio(client, monkeypatch):
     # le même lien peut être préparé à nouveau
     again = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=a"}).json()
     assert wait_done(c, again["id"])["status"] == "done"
+
+
+# ---------- chapitres ----------
+
+def test_silence_cuts():
+    from app.chapters import silence_cuts
+    hour = 3600
+    # pauses ordinaires (~2 s) toutes les 30 s, et 4 longues pauses de chapitre
+    pauses = [(t, 1.8 + (t % 7) / 20) for t in range(30, 3 * hour, 30)]
+    long_ones = [(1200.0, 4.5), (2900.0, 5.0), (5000.0, 3.9), (5100.0, 4.2), (10790.0, 6.0)]
+    cuts = silence_cuts(pauses + long_ones, 3 * hour)
+    # 5000 et 5100 trop proches (parties de 5 min min.) : la plus longue gagne ; 10790 trop près de la fin
+    assert cuts == [1200.0, 2900.0, 5100.0]
+    assert silence_cuts(pauses + long_ones, 15 * 60) == []  # fichier court
+    assert silence_cuts(pauses, 3 * hour) == []  # aucune pause hors du commun
+
+
+def _fake_analysis(monkeypatch, file_chaps, duration, pauses):
+    from app import chapters as ch
+    monkeypatch.setattr(ch, "file_chapters", lambda path: (file_chaps, duration))
+    monkeypatch.setattr(ch, "silences", lambda path: pauses)
+
+
+def wait_chapters(c, jid):
+    for _ in range(100):
+        r = c.get(f"/api/downloads/{jid}/chapters").json()
+        if r["status"] != "pending":
+            return r
+        time.sleep(0.05)
+    raise AssertionError("chapitres jamais trouvés")
+
+
+def test_chapters_from_file(client, monkeypatch):
+    from app.chapters import Chapter
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": "Creative Commons Attribution license (reuse allowed)"})
+    _fake_analysis(monkeypatch, [Chapter(title="Chapitre 1 : Une fête", start=0), Chapter(title="Chapitre 2", start=4118)],
+                   9000, [])
+    job = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=chap"}).json()
+    wait_done(c, job["id"])
+    r = wait_chapters(c, job["id"])
+    assert r == {"status": "ready", "source": "file",
+                 "chapters": [{"title": "Chapitre 1 : Une fête", "start": 0.0}, {"title": "Chapitre 2", "start": 4118.0}]}
+    # suppression : chapitres oubliés
+    app.state.db.conn.execute("UPDATE users SET is_admin = 1")
+    app.state.accounts._cache.clear()
+    c.delete(f"/api/admin/downloads/{job['id']}")
+    assert not app.state.db.conn.execute("SELECT 1 FROM download_chapters WHERE id = ?", (job["id"],)).fetchone()
+
+
+def test_chapters_from_silences(client, monkeypatch):
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": "Creative Commons Attribution license (reuse allowed)"})
+    pauses = [(t, 2.0) for t in range(60, 7200, 60)] + [(1500.0, 5.0), (4000.0, 4.0)]
+    _fake_analysis(monkeypatch, [], 7200, pauses)
+    job = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=sil"}).json()
+    wait_done(c, job["id"])
+    r = wait_chapters(c, job["id"])
+    assert r["source"] == "silence"
+    assert r["chapters"] == [{"title": "Partie 1", "start": 0.0}, {"title": "Partie 2", "start": 1500.0},
+                             {"title": "Partie 3", "start": 4000.0}]
+
+
+def test_no_chapters_for_short_file(client, monkeypatch):
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": "Creative Commons Attribution license (reuse allowed)"})
+    _fake_analysis(monkeypatch, [], 600, [(300.0, 6.0)])
+    job = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=court"}).json()
+    wait_done(c, job["id"])
+    assert wait_chapters(c, job["id"]) == {"status": "none", "source": None, "chapters": []}
+    assert c.get("/api/downloads/00000000000000000000/chapters").status_code == 404

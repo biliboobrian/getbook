@@ -328,6 +328,21 @@ export function downloadTracks(id: string): Promise<Track[]> {
   return get(`/api/downloads/${id}/tracks`)
 }
 
+export interface Chapter {
+  title: string
+  start: number // secondes
+}
+export interface Chapters {
+  status: 'ready' | 'pending' | 'none'
+  source: 'file' | 'silence' | null
+  chapters: Chapter[]
+}
+
+/** Chapitres d'un livre en un seul fichier (inscrits dans le fichier, ou repérés aux silences). */
+export function downloadChapters(id: string): Promise<Chapters> {
+  return get(`/api/downloads/${id}/chapters`)
+}
+
 export function trackUrl(id: string, index: number): string {
   return `${API_URL}/api/downloads/${id}/tracks/${index}`
 }

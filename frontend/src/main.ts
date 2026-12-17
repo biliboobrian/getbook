@@ -362,7 +362,9 @@ function libraryRow(item: LibraryItem, n: number): HTMLElement {
     renderLibrary()
   })
   const part = listened(item)
-  const chapters = item.tracks && item.tracks.length > 1 ? `${item.tracks.length} chapitres` : null
+  const marks = item.chapters?.status === 'ready' ? item.chapters.chapters.length : 0
+  const chapters = item.tracks && item.tracks.length > 1 ? `${item.tracks.length} chapitres`
+    : marks > 1 ? `${marks} ${item.chapters?.source === 'silence' ? 'parties' : 'chapitres'}` : null
   const pos = item.position && !item.finished && (item.position.time > 0 || item.position.track > 0)
     ? (item.tracks && item.tracks.length > 1 ? `chapitre ${item.position.track + 1} · ` : '') + clock(item.position.time)
     : null

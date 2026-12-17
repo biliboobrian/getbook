@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
+from . import chapters as chapters_mod
+from .chapters import Chapters
 from .db import Database
 from .licenses import DEFAULT_POLICY, LicensePolicy, SeenLicense
 
@@ -47,6 +49,10 @@ CREATE TABLE IF NOT EXISTS downloads (
     id          TEXT PRIMARY KEY,      -- empreinte de l'URL
     data        TEXT NOT NULL,         -- DownloadJob (JSON)
     accessed_at REAL NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS download_chapters (
+    id          TEXT PRIMARY KEY,      -- téléchargement
+    data        TEXT NOT NULL          -- Chapters (JSON) : chapitres du fichier ou silences
 ) WITHOUT ROWID;
 """
 
@@ -263,6 +269,8 @@ class Downloader:
         self.tasks: set[asyncio.Task] = set()
         self.slots = asyncio.Semaphore(concurrent)
         self.check_locks: dict[str, asyncio.Lock] = {}
+        self.analyses: dict[str, asyncio.Task] = {}  # chapitres en cours de recherche
+        self.analysis_slot = asyncio.Semaphore(1)  # une analyse à la fois (calcul)
         db.conn.executescript(SCHEMA)
         saved = db.get_setting(POLICY_KEY)
         self.policy = LicensePolicy.model_validate_json(saved) if saved else DEFAULT_POLICY
@@ -379,6 +387,7 @@ class Downloader:
                 await self._save(job)
                 shutil.rmtree(target, ignore_errors=True)
                 target.mkdir(parents=True)
+                await self._forget_chapters(job.id)
 
                 def progress(p: float, phase: str = "download") -> None:
                     job.phase = phase
@@ -403,6 +412,7 @@ class Downloader:
             self.jobs.pop(job.id, None)
         if job.status == "done":
             await self.prune()
+            self._analyse_soon(job.id)
 
     async def attach_book(self, jid: str, book: BookRef) -> DownloadJob | None:
         """Associe le livre d'origine à un fichier préparé avant qu'il ne soit connu
@@ -442,6 +452,59 @@ class Downloader:
         await self.db.run(lambda: self.db.conn.execute(
             "UPDATE downloads SET accessed_at = ? WHERE id = ?", (time.time(), jid)))
 
+    # --- chapitres ---
+    async def _forget_chapters(self, jid: str) -> None:
+        await self.db.run(lambda: self.db.conn.execute("DELETE FROM download_chapters WHERE id = ?", (jid,)))
+
+    def _analyse_soon(self, jid: str) -> None:
+        if jid in self.analyses:
+            return
+        task = asyncio.create_task(self._analyse(jid))
+        self.analyses[jid] = task
+        task.add_done_callback(lambda _t: self.analyses.pop(jid, None))
+
+    async def _analyse(self, jid: str) -> None:
+        async with self.analysis_slot:
+            job = await self.get(jid)
+            path = self.file(job) if job else None
+            if path is None:
+                return
+            try:
+                found = await asyncio.to_thread(chapters_mod.analyse, path)
+            except Exception as exc:  # ffmpeg absent, fichier illisible… : pas de chapitres
+                log.warning("Chapitres de %s : %r", path.name, exc)
+                found = Chapters(status="none")
+            if self.file(job) is not None:  # pas supprimé pendant l'analyse
+                await self.db.run(lambda: self.db.conn.execute(
+                    "INSERT OR REPLACE INTO download_chapters (id, data) VALUES (?, ?)", (jid, found.model_dump_json())))
+
+    async def analyse_missing(self) -> None:
+        """Recherche, une à une, les chapitres des livres déjà présents qui n'en ont pas encore."""
+        def missing() -> list[str]:
+            return [r[0] for r in self.db.conn.execute(
+                "SELECT d.id FROM downloads d LEFT JOIN download_chapters c ON c.id = d.id WHERE c.id IS NULL")]
+        for jid in await self.db.run(missing):
+            job = await self.get(jid)
+            path = self.file(job) if job else None
+            if path is not None and path.suffix.lower() != ".zip":
+                self._analyse_soon(jid)
+
+    async def chapters(self, jid: str) -> Chapters | None:
+        """Chapitres d'un livre en un seul fichier ; recherchés à la première demande
+        (« pending » en attendant). None : livre inconnu ou fichier absent."""
+        job = await self.get(jid)
+        path = self.file(job) if job else None
+        if path is None:
+            return None
+        if path.suffix.lower() == ".zip":  # déjà découpé en pistes
+            return Chapters(status="none")
+        row = await self.db.run(lambda: self.db.conn.execute(
+            "SELECT data FROM download_chapters WHERE id = ?", (jid,)).fetchone())
+        if row:
+            return Chapters.model_validate_json(row[0])
+        self._analyse_soon(jid)
+        return Chapters(status="pending")
+
     async def delete(self, jid: str) -> bool:
         """Supprime un livre audio (fichiers et entrée) ; refusé pendant sa préparation."""
         job = self.jobs.get(jid)
@@ -449,6 +512,7 @@ class Downloader:
             raise RuntimeError("Préparation en cours : attendez qu'elle se termine")
         found = await self.db.run(lambda: self.db.conn.execute(
             "DELETE FROM downloads WHERE id = ?", (jid,)).rowcount > 0)
+        await self._forget_chapters(jid)
         target = self.dir / jid
         found = found or target.is_dir()
         await asyncio.to_thread(shutil.rmtree, target, True)
@@ -493,6 +557,7 @@ class Downloader:
             shutil.rmtree(self.dir / jid, ignore_errors=True)
             total -= job.size or 0
             await self.db.run(lambda i=jid: self.db.conn.execute("DELETE FROM downloads WHERE id = ?", (i,)))
+            await self._forget_chapters(jid)
 
 
 def _zip(files: list[Path], archive: Path) -> None:

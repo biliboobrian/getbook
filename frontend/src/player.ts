@@ -1,6 +1,6 @@
 // Lecteur audio persistant : barre en bas (ordinateur, tablette), mini-lecteur extensible
 // en plein écran (mobile). Reprise à la dernière position, chapitres, vitesse, écran verrouillé.
-import { ApiError, downloadTracks, trackUrl, type Track } from './api'
+import { ApiError, downloadChapters, downloadTracks, trackUrl, type Chapter, type Track } from './api'
 import { icon } from './icons'
 import { itemArt, libraryItem, updateItem, type LibraryItem } from './library'
 import { artwork, clock, el, iconButton, toast, trackTitle } from './ui'
@@ -17,6 +17,10 @@ audio.preload = 'metadata'
 let item: LibraryItem | null = null
 let tracks: Track[] = []
 let index = 0
+// Livre en un seul fichier : chapitres repérés dans ce fichier (navigation par position)
+let marks: Chapter[] = []
+let markSource: 'file' | 'silence' | null = null
+let markIndex = 0
 let seeking = false
 let lastSave = 0
 const listeners = new Set<() => void>()
@@ -63,8 +67,10 @@ root.append(
 // File des chapitres (panneau latéral sur grand écran, plein écran sur mobile)
 const queueList = el('ol', { className: 'queue-list' })
 const queueClose = iconButton(icon('close'), 'Fermer')
+const queueNote = el('p', { className: 'queue-note', hidden: true },
+  'Repères placés automatiquement sur les longs silences : ils peuvent tomber à côté d\'un vrai changement de chapitre.')
 const queue = el('aside', { className: 'queue', hidden: true },
-  el('header', {}, el('h2', {}, 'Chapitres'), queueClose), queueList)
+  el('header', {}, el('h2', {}, 'Chapitres'), queueClose), queueNote, queueList)
 queue.setAttribute('aria-label', 'Chapitres')
 
 export function mountPlayer(parent: HTMLElement): void {
@@ -93,6 +99,7 @@ export function stopItem(id: string): void {
   if (item?.id !== id) return
   item = null
   tracks = []
+  setMarks([], null)
   loads++ // ignore le chargement en cours
   audio.pause()
   audio.removeAttribute('src')
@@ -124,11 +131,14 @@ export async function playItem(target: LibraryItem, track?: number, time?: numbe
     changed()
     return
   }
+  setMarks(tracks.length === 1 && item.chapters?.status === 'ready' ? item.chapters.chapters : [], item.chapters?.source ?? null)
+  if (tracks.length === 1 && item.chapters?.status !== 'ready' && item.chapters?.status !== 'none') findMarks(item.id)
   const pos = item.finished ? undefined : item.position
   const startTrack = track ?? pos?.track ?? 0
   let startTime = time ?? (track === undefined ? pos?.time ?? 0 : 0)
   if (pos?.duration && startTime > pos.duration - 3) startTime = 0
   if (item.finished) updateItem(item.id, { finished: false }, false)
+  if (chaptered()) markIndex = markAt(startTime)
   root.hidden = false
   drawNow()
   load(Math.min(startTrack, tracks.length - 1), startTime, true)
@@ -179,16 +189,79 @@ function skip(seconds: number): void {
   audio.currentTime = Math.min(Math.max(audio.currentTime + seconds, 0), d)
 }
 
+// ---------- chapitres ----------
+const chaptered = () => marks.length > 1
+/** Chapitre en cours : piste de l'archive, ou repère du fichier unique. */
+const current = () => (chaptered() ? markIndex : index)
+const count = () => (chaptered() ? marks.length : tracks.length)
+
+function setMarks(list: Chapter[], source: 'file' | 'silence' | null): void {
+  marks = list
+  markSource = list.length > 1 ? source : null
+  markIndex = markAt(audio.currentTime)
+}
+
+function markAt(t: number): number {
+  let i = 0
+  for (let k = 0; k < marks.length; k++) if (marks[k].start <= t + 0.5) i = k
+  return i
+}
+
+/** Chapitres du fichier, cherchés par le serveur à la première écoute (quelques minutes au plus). */
+async function findMarks(id: string, attempt = 0): Promise<void> {
+  try {
+    const found = await downloadChapters(id)
+    if (found.status === 'pending') {
+      if (attempt < 40) setTimeout(() => { if (item?.id === id) findMarks(id, attempt + 1) }, 15000)
+      return
+    }
+    updateItem(id, { chapters: found }, false)
+    if (item?.id !== id || tracks.length !== 1) return
+    item.chapters = found
+    setMarks(found.status === 'ready' ? found.chapters : [], found.source)
+    drawNow()
+    drawQueue()
+    mediaSession()
+    changed()
+  } catch {
+    /* sans chapitres : lecture du fichier d'un seul tenant */
+  }
+}
+
+function syncMark(): void {
+  if (!chaptered()) return
+  const i = markAt(audio.currentTime)
+  if (i === markIndex) return
+  markIndex = i
+  drawNow()
+  drawQueue()
+  mediaSession()
+}
+
 function go(n: number): void {
-  if (!item || n < 0 || n >= tracks.length) return
+  if (!item || n < 0 || n >= count()) return
+  if (chaptered()) {
+    audio.currentTime = marks[n].start
+    if (audio.paused) tryPlay()
+    syncMark()
+    return
+  }
   load(n, 0, true)
 }
 
 function prev(): void {
   // comme partout : revient au début du chapitre, ou au précédent si on vient de commencer
+  if (chaptered()) {
+    const i = markAt(audio.currentTime)
+    if (audio.currentTime - marks[i].start > 5 || i === 0) audio.currentTime = marks[i].start
+    else go(i - 1)
+    return
+  }
   if (audio.currentTime > 5 || index === 0) audio.currentTime = 0
   else go(index - 1)
 }
+
+const next = () => go(current() + 1)
 
 function speed(): number {
   const s = Number(localStorage.getItem(SPEED_KEY))
@@ -205,6 +278,7 @@ function saveNow(notify = true): void {
 // ---------- affichage ----------
 function trackName(n: number): string {
   if (!item) return ''
+  if (chaptered()) return marks[markIndex]?.title ?? item.title
   return tracks.length > 1 ? trackTitle(tracks[n]?.name ?? '') : item.title
 }
 
@@ -212,13 +286,14 @@ function drawNow(): void {
   if (!item) return
   const book = item.book
   artBox.replaceChildren(artwork(itemArt(item), book?.title ?? item.title, 'pl-cover', true))
-  titleEl.textContent = tracks.length > 1 ? trackName(index) : (book?.title ?? item.title)
-  subEl.textContent = tracks.length > 1
-    ? `${book?.title ?? item.title} · chapitre ${index + 1}/${tracks.length}`
+  const many = count() > 1
+  titleEl.textContent = many ? trackName(index) : (book?.title ?? item.title)
+  subEl.textContent = many
+    ? `${book?.title ?? item.title} · ${markSource === 'silence' ? 'partie' : 'chapitre'} ${current() + 1}/${count()}`
     : (book ? book.authors.join(', ') || item.title : item.uploader ?? '')
   prevBtn.disabled = false
-  nextBtn.disabled = index >= tracks.length - 1
-  queueBtn.hidden = tracks.length < 2
+  nextBtn.disabled = current() >= count() - 1
+  queueBtn.hidden = !many
   speedBtn.textContent = `${String(speed()).replace('.', ',')}×`
 }
 
@@ -247,6 +322,19 @@ function drawTime(): void {
 }
 
 function drawQueue(): void {
+  queueNote.hidden = markSource !== 'silence'
+  if (chaptered()) {
+    queueList.replaceChildren(...marks.map((m, n) => {
+      const b = el('button', { type: 'button', className: 'queue-item' + (n === markIndex ? ' current' : '') },
+        el('span', { className: 'queue-n' }, String(n + 1)),
+        el('span', { className: 'queue-name' }, m.title),
+        el('span', { className: 'queue-time' }, clock(m.start)))
+      if (n === markIndex) b.setAttribute('aria-current', 'true')
+      b.addEventListener('click', () => go(n))
+      return el('li', {}, b)
+    }))
+    return
+  }
   queueList.replaceChildren(...tracks.map((t, n) => {
     const b = el('button', { type: 'button', className: 'queue-item' + (n === index ? ' current' : '') },
       el('span', { className: 'queue-n' }, String(n + 1)),
@@ -288,7 +376,7 @@ if ('mediaSession' in navigator) {
     ['seekbackward', (d) => skip(-(d.seekOffset ?? BACK))],
     ['seekforward', (d) => skip(d.seekOffset ?? FORWARD)],
     ['previoustrack', () => prev()],
-    ['nexttrack', () => go(index + 1)],
+    ['nexttrack', () => next()],
     ['seekto', (d) => { if (d.seekTime != null) audio.currentTime = d.seekTime }],
   ]
   for (const [action, handler] of actions) {
@@ -316,11 +404,12 @@ audio.addEventListener('play', () => { drawPlay(); changed() })
 audio.addEventListener('pause', () => { drawPlay(); saveNow(); changed() })
 audio.addEventListener('timeupdate', () => {
   drawTime()
+  syncMark()
   if (Date.now() - lastSave > 5000) saveNow(false)
 })
 audio.addEventListener('loadedmetadata', () => { drawTime(); positionState() })
 audio.addEventListener('ratechange', positionState)
-audio.addEventListener('seeked', positionState)
+audio.addEventListener('seeked', () => { positionState(); syncMark() })
 audio.addEventListener('ended', () => {
   if (!item) return
   if (index < tracks.length - 1) return go(index + 1)
@@ -336,7 +425,7 @@ audio.addEventListener('error', () => {
 playBtn.addEventListener('click', toggle)
 miniPlay.addEventListener('click', (e) => { e.stopPropagation(); toggle() })
 prevBtn.addEventListener('click', prev)
-nextBtn.addEventListener('click', () => go(index + 1))
+nextBtn.addEventListener('click', next)
 backBtn.addEventListener('click', () => skip(-BACK))
 fwdBtn.addEventListener('click', () => skip(FORWARD))
 seek.addEventListener('input', () => {

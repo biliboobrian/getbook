@@ -16,6 +16,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .auth import COOKIE, SESSION_TTL, Accounts, AdminInvite, AuthError, Credentials, InviteCheck, InviteInfo, \
     NewInvite, Registration, User, UserInfo, UserUpdate
+from .chapters import Chapters
 from .config import get_settings
 from .covers import CoverStore, localize
 from .db import Database
@@ -45,6 +46,7 @@ async def lifespan(app: FastAPI):
         app.state.db, data / "downloads", max_bytes=settings.download_max_file_mb * 1024 * 1024,
         max_total=int(settings.downloads_max_gb * 1024 ** 3), keep=settings.downloads_keep_days * 24 * 3600)
     await app.state.downloads.prune()
+    await app.state.downloads.analyse_missing()  # chapitres des livres déjà présents (en tâche de fond)
     await app.state.db.run(app.state.db.cleanup, settings.stale_keep)
     app.state.http = httpx.AsyncClient(
         timeout=settings.request_timeout,
@@ -594,6 +596,16 @@ async def download_tracks(request: Request, jid: Annotated[str, PathParam(patter
     downloader, path = await _ready_file(request, jid)
     tracks = await asyncio.to_thread(downloader.tracks, path)
     return [Track(index=i, name=name, size=size) for i, (name, _, size) in enumerate(tracks)]
+
+
+@app.get("/api/downloads/{jid}/chapters", response_model=Chapters)
+async def download_chapters(request: Request, jid: Annotated[str, PathParam(pattern=r"^[0-9a-f]{20}$")]) -> Chapters:
+    """Chapitres d'un livre en un seul fichier : inscrits dans le fichier, sinon repérés
+    par les longs silences. Recherchés à la première demande (« pending » en attendant)."""
+    found = await _downloader(request).chapters(jid)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Fichier indisponible")
+    return found
 
 
 @app.get("/api/downloads/{jid}/tracks/{n}")

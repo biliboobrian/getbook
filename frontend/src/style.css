@@ -366,6 +366,9 @@ input[type='range']:hover::-moz-range-thumb, input[type='range']:focus-visible::
 .queue-item.current { color: var(--accent); font-weight: 700; }
 .queue-n { color: var(--dim); min-width: 1.8em; text-align: right; font-variant-numeric: tabular-nums; }
 .queue-item.current .queue-n { color: var(--accent); }
+.queue-name { flex: 1; min-width: 0; }
+.queue-time { color: var(--dim); font-size: 0.82rem; font-variant-numeric: tabular-nums; font-weight: 400; }
+.queue-note { margin: 0 1.1rem 0.5rem; color: var(--dim); font-size: 0.8rem; line-height: 1.4; }
 
 /* Messages */
 .toast {

@@ -25,6 +25,15 @@ Sur la page d'un livre, les boutons **Ebook** et **Audiobook** lancent une reche
 
 La **licence déclarée par la source** (Creative Commons, domaine public, licence standard YouTube…) est affichée à côté du bouton ; elle ne conditionne pas le téléchargement. L'administration peut l'exiger (*Téléchargements → Licences*). Les fichiers sont gardés dans le volume `/data/downloads` : 30 jours après la dernière demande, et dans la limite de 10 Go (les plus anciens sont supprimés). YouTube change souvent : reconstruire l'image régulièrement met yt-dlp à jour.
 
+## Chapitres
+
+Un livre audio en un seul fichier est découpé en chapitres dans le lecteur (liste « Chapitres », boutons précédent / suivant, titre sur l'écran verrouillé) :
+
+- **chapitres du fichier** : yt-dlp y copie ceux de la vidéo d'origine (horodatages de la description YouTube…), avec leurs titres ;
+- sinon, pour un fichier de plus de 20 min, **repères sur les longs silences** (les pauses entre chapitres sont plus longues que celles entre phrases) : « Partie 1, 2… », au moins 5 min chacune, signalés comme approximatifs.
+
+Analyse faite une fois par fichier (ffprobe / ffmpeg, ~45 s pour 9 h d'audio, un livre à la fois), après la préparation ; au démarrage, les livres déjà présents sont analysés. Un livre en plusieurs fichiers (archive zip) a déjà une piste par chapitre.
+
 ## Comptes et invitations
 
 L'application demande une connexion (identifiant + mot de passe) ; toute l'API est réservée aux comptes connectés (session par cookie HttpOnly, 180 jours, prolongée à l'usage). On ne s'inscrit que sur **invitation** :
@@ -127,6 +136,7 @@ La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derri�
 | GET | `/api/media/check?url=…` | contrôle d'un lien : site pris en charge, licence déclarée (`license`, `license_key` pour l'affichage) |
 | POST | `/api/downloads` | `{url}` : prépare le téléchargement (403 si le réglage des licences le refuse) |
 | GET | `/api/downloads/{id}` · `/api/downloads/{id}/file` | avancement · fichier |
+| GET | `/api/downloads/{id}/chapters` | chapitres d'un fichier unique : `{status: ready\|pending\|none, source: file\|silence, chapters: [{title, start}]}` |
 | GET | `/api/covers/{hash}-{l\|s}.webp` | jaquette compressée (l = 600 px, s = vignette 220 px) |
 | GET | `/api/stats` | contenu du cache serveur |
 | GET | `/api/health` | — |

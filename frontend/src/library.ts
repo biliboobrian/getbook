@@ -1,6 +1,6 @@
 // Bibliothèque d'écoute : les livres audio du serveur (communs à tous les appareils),
 // avec, gardées sur cet appareil, la position d'écoute et la liste des pistes.
-import { sourceThumbnail, type BookRef, type DownloadJob, type Track } from './api'
+import { sourceThumbnail, type BookRef, type Chapters, type DownloadJob, type Track } from './api'
 
 export type LibraryBook = BookRef
 
@@ -14,6 +14,7 @@ export interface LibraryItem {
   book: LibraryBook | null
   addedAt: number
   tracks?: Track[]
+  chapters?: Chapters // repères dans un fichier unique (une fois trouvés)
   position?: { track: number; time: number; duration?: number; at: number }
   finished?: boolean
 }
@@ -109,6 +110,7 @@ export function syncLibrary(jobs: DownloadJob[]): void {
       book: job.book ?? known?.book ?? null,
       addedAt: known?.addedAt ?? now - n, // ordre du serveur pour les nouveaux
       tracks: sameFile ? known?.tracks : undefined,
+      chapters: sameFile ? known?.chapters : undefined,
     }
   })
   write(items)
