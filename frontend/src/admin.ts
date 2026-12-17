@@ -1,6 +1,6 @@
 import './style.css'
 import './admin.css'
-import { formatDuration, formatSize, type Book, type DownloadJob, type WebLinks } from './api'
+import { formatAudio, formatDuration, formatSize, type Book, type DownloadJob, type WebLinks } from './api'
 import { icon, type IconName } from './icons'
 import { el, type Child } from './ui'
 
@@ -442,7 +442,9 @@ function audioPanel(): HTMLElement {
       el('div', {},
         el('strong', {}, title),
         el('span', { className: 'user-meta' }, ...[j.book && j.title ? `${j.title} · ` : '', link,
-          ` · ${i.disk_bytes ? formatSize(i.disk_bytes) : 'aucun fichier'} · écouté ou demandé ${ago(i.accessed_at)}`]),
+          ` · ${i.disk_bytes ? formatSize(i.disk_bytes) : 'aucun fichier'}`,
+          j.status === 'done' && formatAudio(j.audio, j.filename) ? ` · ${formatAudio(j.audio, j.filename)}` : '',
+          ` · écouté ou demandé ${ago(i.accessed_at)}`]),
         state ? el('span', { className: 'user-meta error' }, state) : null),
       del)
   }

@@ -1,6 +1,7 @@
 import json
 import shutil
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -1589,3 +1590,32 @@ def test_library_has_audio_and_text_items(client, monkeypatch):
     assert c.delete(f"/api/items/{ebook['id']}/library").json()["saved"] is False
     assert [e["item"]["kind"] for e in c.get("/api/library").json()] == ["audio"]
     assert c.put("/api/items/0000000000000000/library").status_code == 404
+
+
+def test_audio_info_parsed(monkeypatch):
+    import subprocess
+    from app import chapters as ch
+    out = json.dumps({"streams": [{"codec_name": "aac", "profile": "LC", "bit_rate": "127998",
+                                   "sample_rate": "44100", "channels": 2}],
+                      "format": {"duration": "3600.5", "bit_rate": "130000"}})
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, out, ""))
+    info = ch.audio_info(Path("x.m4a"))
+    assert info.model_dump() == {"codec": "aac", "profile": "LC", "bitrate": 128, "sample_rate": 44100,
+                                 "channels": 2, "duration": 3600.5}
+    out = json.dumps({"streams": [{"codec_name": "mp3", "profile": "unknown", "sample_rate": "22050",
+                                   "channels": 1}], "format": {"bit_rate": "64000"}})
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, out, ""))
+    info = ch.audio_info(Path("x.mp3"))
+    assert (info.codec, info.profile, info.bitrate, info.channels) == ("mp3", None, 64, 1)
+
+
+def test_download_records_audio_format(client, monkeypatch):
+    from app import chapters as ch
+    c = client()
+    fake_ytdlp(monkeypatch, {})
+    monkeypatch.setattr(ch, "audio_info", lambda path: ch.AudioInfo(codec="aac", bitrate=128, sample_rate=44100,
+                                                                     channels=2, duration=60.0))
+    job = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=fmt"}).json()
+    done = wait_done(c, job["id"])
+    assert done["audio"]["codec"] == "aac" and done["audio"]["bitrate"] == 128
+    assert c.get("/api/downloads").json()[0]["audio"]["sample_rate"] == 44100

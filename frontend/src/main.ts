@@ -1,7 +1,7 @@
 import './style.css'
 import { registerSW } from 'virtual:pwa-register'
 import {
-  attachBook, checkMedia, downloadFileUrl, sourceThumbnail, downloadStatus, formatDuration, formatSize, isMediaUrl, listDownloads, shortLicense,
+  attachBook, checkMedia, downloadFileUrl, formatAudio, sourceThumbnail, downloadStatus, formatDuration, formatSize, isMediaUrl, listDownloads, shortLicense,
   startDownload, type DownloadJob, type MediaCheck,
   ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getItem, getItems, itemPath, recallBook,
   rememberBook, searchBooks, type Book, type BookItems, type Item, type LinkKind,
@@ -451,6 +451,8 @@ function audioCard(item: LibraryItem): HTMLLIElement {
       chapters ? el('span', { className: 'card-badge' }, chapters) : null),
     el('strong', { className: 'title' }, link),
     el('span', { className: 'meta' }, item.book?.authors.join(', ') || item.uploader || ''),
+    el('span', { className: 'meta dim' }, [formatAudio(item.audio, item.filename), item.size ? formatSize(item.size) : '']
+      .filter(Boolean).join(' · ')),
     progressBar(listened(item)),
     el('span', { className: 'meta dim' }, item.finished ? 'terminé' : pos ? `reprise à ${pos}` : 'pas encore écouté'))
   clickable(card, target, { fromLibrary: true })
@@ -1079,6 +1081,9 @@ function renderItem(item: Item, book: Book | null, loading: boolean) {
       el('h2', {}, 'Source'),
       el('p', {}, el('a', { href: item.url, target: '_blank', rel: 'noopener noreferrer' }, item.title)),
       item.content && el('p', { className: 'track-desc' }, item.content),
+      job?.status === 'done' && el('p', { className: 'file-info' }, el('strong', {}, 'Fichier : '),
+        [formatAudio(job.audio, job.filename, true), job.size ? formatSize(job.size) : '',
+          job.audio?.duration ? clock(job.audio.duration) : ''].filter(Boolean).join(' · ')),
       !book && item.status === 'ready' &&
         el('p', { className: 'status' }, 'Livre non identifié : aucun livre des catalogues ne correspond à ce titre.'),
       item.status === 'pending' && el('p', { className: 'status' }, 'Identification du livre en cours…')),

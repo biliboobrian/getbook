@@ -323,6 +323,36 @@ export interface DownloadJob {
   size: number | null
   error: string | null
   book?: BookRef | null
+  audio?: AudioInfo | null // format de compression (relevé par ffprobe)
+}
+
+/** Format de compression d'un fichier audio. */
+export interface AudioInfo {
+  codec: string
+  profile: string | null
+  bitrate: number | null // kbit/s
+  sample_rate: number | null // Hz
+  channels: number | null
+  duration: number | null // s
+}
+
+const CODECS: Record<string, string> = { mp3: 'MP3', aac: 'AAC', opus: 'Opus', vorbis: 'Vorbis', flac: 'FLAC', alac: 'ALAC' }
+
+/** « AAC 128 kbit/s » (court) ou « AAC LC · 128 kbit/s · 44,1 kHz · stéréo » ; à défaut,
+ * l'extension du fichier (« MP3 »). */
+export function formatAudio(audio: AudioInfo | null | undefined, filename?: string | null, long = false): string {
+  if (!audio) {
+    const ext = filename?.match(/\.([a-z0-9]{2,4})$/i)?.[1]
+    return ext ? (ext.toLowerCase() === 'zip' ? 'Archive ZIP' : ext.toUpperCase()) : ''
+  }
+  const codec = CODECS[audio.codec] ?? audio.codec.toUpperCase()
+  const name = long && audio.profile ? `${codec} ${audio.profile}` : codec
+  const rate = audio.bitrate ? `${audio.bitrate} kbit/s` : ''
+  if (!long) return [name, rate].filter(Boolean).join(' ')
+  const khz = audio.sample_rate ? `${(audio.sample_rate / 1000).toLocaleString('fr-FR', { maximumFractionDigits: 1 })} kHz` : ''
+  const ch = audio.channels === 1 ? 'mono' : audio.channels === 2 ? 'stéréo' : audio.channels ? `${audio.channels} canaux` : ''
+  const zip = filename?.toLowerCase().endsWith('.zip') ? 'archive ZIP de pistes' : ''
+  return [name, rate, khz, ch, zip].filter(Boolean).join(' · ')
 }
 
 /** Livre de la page où le lien a été trouvé (titre et jaquette dans la bibliothèque). */

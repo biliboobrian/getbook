@@ -98,6 +98,7 @@ class DownloadJob(BaseModel):
     size: int | None = None
     format: str | None = None  # format audio livré (AUDIO_FORMAT au moment de la préparation)
     book: BookRef | None = None
+    audio: chapters_mod.AudioInfo | None = None  # format de compression (codec, débit…)
     error: str | None = None
 
 
@@ -106,6 +107,14 @@ class Track(BaseModel):
     index: int
     name: str
     size: int
+
+
+def _audio_info(path: Path) -> "chapters_mod.AudioInfo | None":
+    try:
+        return chapters_mod.audio_info(path)
+    except Exception as exc:  # ffprobe absent, fichier illisible : format inconnu
+        log.warning("Format de %s : %r", path.name, exc)
+        return None
 
 
 def zip_tracks(archive: Path) -> list[tuple[str, int, int]]:
@@ -396,9 +405,12 @@ class Downloader:
                 files = sorted(p for p in target.iterdir() if p.is_file() and not p.name.endswith(".part"))
                 if not files:
                     raise RuntimeError("aucun fichier obtenu (trop volumineux ?)")
+                job.audio = await asyncio.to_thread(_audio_info, files[0])
                 if len(files) == 1:
                     final = files[0]
                 else:  # livre en chapitres : une archive, sans recompression
+                    if job.audio:
+                        job.audio.duration = None  # celle d'une seule piste
                     final = target / f"{_safe_name(job.title or job.id)}.zip"
                     await asyncio.to_thread(_zip, files, final)
                 job.filename, job.size, job.format = final.name, final.stat().st_size, AUDIO_FORMAT
@@ -477,6 +489,21 @@ class Downloader:
             if self.file(job) is not None:  # pas supprimé pendant l'analyse
                 await self.db.run(lambda: self.db.conn.execute(
                     "INSERT OR REPLACE INTO download_chapters (id, data) VALUES (?, ?)", (jid, found.model_dump_json())))
+
+    async def probe_missing(self) -> None:
+        """Format de compression des livres audio préparés avant qu'il ne soit relevé."""
+        async def run() -> None:
+            for job in await self.all():
+                path = self.file(job) if job.status == "done" and job.audio is None else None
+                if path is None or path.suffix.lower() == ".zip":
+                    continue
+                info = await asyncio.to_thread(_audio_info, path)
+                if info and self.file(job) is not None:
+                    job.audio = info
+                    await self._save(job)
+        task = asyncio.create_task(run())
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
 
     async def analyse_missing(self) -> None:
         """Recherche, une à une, les chapitres des livres déjà présents qui n'en ont pas encore."""

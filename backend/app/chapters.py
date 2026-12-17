@@ -29,6 +29,45 @@ class Chapters(BaseModel):
     chapters: list[Chapter] = []
 
 
+class AudioInfo(BaseModel):
+    """Format de compression d'un fichier audio (ffprobe)."""
+    codec: str  # mp3, aac, opus…
+    profile: str | None = None  # ex. LC, HE-AAC
+    bitrate: int | None = None  # kbit/s
+    sample_rate: int | None = None  # Hz
+    channels: int | None = None
+    duration: float | None = None  # secondes (None pour une archive de pistes)
+
+
+def audio_info(path: Path) -> AudioInfo | None:
+    """Codec, débit, fréquence et canaux de la 1re piste audio du fichier."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-print_format", "json", "-select_streams", "a:0",
+         "-show_streams", "-show_format", str(path)],
+        capture_output=True, text=True, timeout=60, check=True).stdout
+    data = json.loads(out)
+    streams = data.get("streams") or []
+    if not streams:
+        return None
+    stream, fmt = streams[0], data.get("format") or {}
+
+    def number(value: object) -> float | None:
+        try:
+            return float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+    rate = number(stream.get("bit_rate")) or number(fmt.get("bit_rate"))
+    sample = number(stream.get("sample_rate"))
+    profile = stream.get("profile")
+    return AudioInfo(
+        codec=str(stream.get("codec_name") or "inconnu"),
+        profile=profile if profile and str(profile).lower() not in ("unknown", "none") else None,
+        bitrate=round(rate / 1000) if rate else None,
+        sample_rate=int(sample) if sample else None,
+        channels=stream.get("channels") if isinstance(stream.get("channels"), int) else None,
+        duration=number(fmt.get("duration")))
+
+
 def file_chapters(path: Path) -> tuple[list[Chapter], float]:
     """Chapitres inscrits dans le fichier, et sa durée."""
     out = subprocess.run(
