@@ -14,8 +14,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .auth import COOKIE, SESSION_TTL, Accounts, AuthError, Credentials, InviteCheck, InviteInfo, NewInvite, \
-    Registration, User
+from .auth import COOKIE, SESSION_TTL, Accounts, AdminInvite, AuthError, Credentials, InviteCheck, InviteInfo, \
+    NewInvite, Registration, User, UserInfo, UserUpdate
 from .config import get_settings
 from .covers import CoverStore, localize
 from .db import Database
@@ -350,6 +350,7 @@ admin = APIRouter(prefix="/api/admin", dependencies=[Depends(require_admin)])
 class AdminInfo(BaseModel):
     fields: dict[str, str]
     searxng: bool
+    user: User | None = None  # compte connecté (None : accès par ADMIN_PASSWORD)
 
 
 class TestRequest(BaseModel):
@@ -364,8 +365,53 @@ class TestResponse(BaseModel):
 
 
 @admin.get("/info", response_model=AdminInfo)
-async def admin_info() -> AdminInfo:
-    return AdminInfo(fields=FIELDS, searxng=bool(settings.searxng_url))
+async def admin_info(request: Request) -> AdminInfo:
+    return AdminInfo(fields=FIELDS, searxng=bool(settings.searxng_url), user=request.state.user)
+
+
+# --- comptes ---
+@admin.get("/users", response_model=list[UserInfo])
+async def admin_users(request: Request) -> list[UserInfo]:
+    return await request.app.state.accounts.users()
+
+
+@admin.patch("/users/{uid}", response_model=list[UserInfo])
+async def admin_update_user(request: Request, uid: int, change: UserUpdate) -> list[UserInfo]:
+    """Droits d'administration, ou nouveau mot de passe (les sessions du compte sont fermées)."""
+    try:
+        return await request.app.state.accounts.update_user(uid, change, request.state.user)
+    except AuthError as exc:
+        raise _auth_error(exc) from exc
+
+
+@admin.delete("/users/{uid}", status_code=204)
+async def admin_delete_user(request: Request, uid: int) -> Response:
+    try:
+        await request.app.state.accounts.delete_user(uid, request.state.user)
+    except AuthError as exc:
+        raise _auth_error(exc) from exc
+    return Response(status_code=204)
+
+
+class InviteRequest(BaseModel):
+    admin: bool = False
+
+
+@admin.get("/invites", response_model=list[AdminInvite])
+async def admin_invites(request: Request) -> list[AdminInvite]:
+    return await request.app.state.accounts.all_invites()
+
+
+@admin.post("/invites", response_model=NewInvite)
+async def admin_new_invite(request: Request, body: InviteRequest) -> NewInvite:
+    return await request.app.state.accounts.invite(request.state.user, admin=body.admin)
+
+
+@admin.delete("/invites/{invite_id}", status_code=204)
+async def admin_revoke_invite(request: Request, invite_id: Annotated[str, PathParam(pattern=r"^[0-9a-f]{64}$")]) -> Response:
+    if not await request.app.state.accounts.revoke_invite(invite_id):
+        raise HTTPException(status_code=404, detail="Invitation inconnue ou déjà utilisée")
+    return Response(status_code=204)
 
 
 @admin.get("/profiles", response_model=list[LinkProfile])

@@ -1,6 +1,8 @@
 import './style.css'
 import './admin.css'
 import { formatDuration, type Book, type WebLinks } from './api'
+import { icon, type IconName } from './icons'
+import { el, type Child } from './ui'
 
 // ---------- Types (miroir de l'API /api/admin) ----------
 interface LinkProfile {
@@ -49,6 +51,27 @@ interface LicensesAdmin {
 interface AdminInfo {
   fields: Record<string, string>
   searxng: boolean
+  user: { id: number; login: string; is_admin: boolean } | null
+}
+
+interface UserInfo {
+  id: number
+  login: string
+  is_admin: boolean
+  created_at: number
+  last_seen: number | null
+  invited_by: string | null
+  sessions: number
+}
+
+interface AdminInvite {
+  id: string
+  created_by: string | null
+  admin: boolean
+  created_at: number
+  expires_at: number | null
+  used_by: string | null
+  used_at: number | null
 }
 
 const API_URL = (import.meta.env.VITE_API_URL ?? '').replace(/\/$/, '')
@@ -61,19 +84,17 @@ const loginForm = $<HTMLFormElement>('#login-form')
 const passwordInput = $<HTMLInputElement>('#password')
 const loginError = $<HTMLParagraphElement>('#login-error')
 const logoutBtn = $<HTMLButtonElement>('#logout')
+const whoami = $<HTMLElement>('#whoami')
 const list = $<HTMLUListElement>('#profile-list')
 const editor = $<HTMLElement>('#editor')
 const newBtn = $<HTMLButtonElement>('#new-profile')
+const usersBtn = $<HTMLButtonElement>('#users-btn')
+const usersSummary = $<HTMLElement>('#users-summary')
 const licensesBtn = $<HTMLButtonElement>('#licenses-btn')
 const licensesSummary = $<HTMLElement>('#licenses-summary')
 
-type Child = Node | string | null | undefined | false
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K, props: Partial<HTMLElementTagNameMap[K]> = {}, ...children: Child[]
-): HTMLElementTagNameMap[K] {
-  const node = Object.assign(document.createElement(tag), props)
-  node.append(...children.filter((c): c is Node | string => !!c))
-  return node
+for (const span of document.querySelectorAll<HTMLElement>('[data-icon]')) {
+  span.replaceWith(icon(span.dataset.icon as IconName))
 }
 
 // ---------- API ----------
@@ -93,7 +114,8 @@ async function api<T>(method: string, path: string, body?: unknown): Promise<T> 
     body: body ? JSON.stringify(body) : undefined,
   })
   if (res.status === 401) {
-    showLogin('Session expirée ou mot de passe incorrect.')
+    // sans mot de passe saisi : simple arrivée sans compte administrateur connecté
+    showLogin(sessionStorage.getItem(TOKEN_KEY) ? 'Session expirée ou mot de passe incorrect.' : '')
     throw new HttpError(401, 'Non autorisé')
   }
   if (!res.ok) {
@@ -116,6 +138,7 @@ function showLogin(error = '') {
   logoutBtn.hidden = true
   loginView.hidden = false
   loginError.textContent = error
+  document.title = 'Administration — GetBook'
   passwordInput.focus()
 }
 
@@ -137,12 +160,15 @@ logoutBtn.addEventListener('click', () => {
 })
 
 // ---------- État ----------
-let info: AdminInfo = { fields: {}, searxng: false }
+let info: AdminInfo = { fields: {}, searxng: false, user: null }
 let profiles: LinkProfile[] = []
 let licenses: LicensesAdmin = { licenses: [], seen: [], require_license: false }
-// pseudo-sélection : page des licences (impossible comme clé de type)
+let users: UserInfo[] = []
+let invites: AdminInvite[] = []
+// pseudo-sélections : pages hors types de recherche (impossibles comme clé de type)
 const LICENSES_PAGE = '@licenses'
-// clé du type édité ('' = nouveau), gardée au rechargement de la page
+const USERS_PAGE = '@users'
+// page affichée ('' = nouveau type), gardée au rechargement de la page
 const SELECTED_KEY = 'getbook:admin-selected'
 let selected: string | null = sessionStorage.getItem(SELECTED_KEY)
 
@@ -153,52 +179,217 @@ const EMPTY: LinkProfile = {
 }
 
 async function start() {
-  ;[info, profiles, licenses] = await Promise.all([
-    api<AdminInfo>('GET', '/info'), api<LinkProfile[]>('GET', '/profiles'), api<LicensesAdmin>('GET', '/licenses')])
+  ;[info, profiles, licenses, users, invites] = await Promise.all([
+    api<AdminInfo>('GET', '/info'), api<LinkProfile[]>('GET', '/profiles'), api<LicensesAdmin>('GET', '/licenses'),
+    api<UserInfo[]>('GET', '/users'), api<AdminInvite[]>('GET', '/invites')])
   loginView.hidden = true
   adminView.hidden = false
   logoutBtn.hidden = !sessionStorage.getItem(TOKEN_KEY) // connexion par compte : déconnexion dans l'app
+  whoami.replaceChildren(...(info.user ? ['Connecté : ', el('strong', {}, info.user.login)] : ['Mot de passe d\'administration']))
   passwordInput.value = ''
   loginError.textContent = ''
-  if (selected === null || (selected && selected !== LICENSES_PAGE && !profiles.some((p) => p.key === selected))) {
-    selected = profiles[0]?.key ?? ''
+  if (selected === null || (selected && !selected.startsWith('@') && !profiles.some((p) => p.key === selected))) {
+    selected = USERS_PAGE
   }
   sessionStorage.setItem(SELECTED_KEY, selected)
   renderList()
   renderEditor()
 }
 
-newBtn.addEventListener('click', () => {
-  selected = ''
+function select(page: string) {
+  selected = page
+  sessionStorage.setItem(SELECTED_KEY, page)
   renderList()
   renderEditor()
-})
+  window.scrollTo(0, 0)
+}
 
-licensesBtn.addEventListener('click', () => {
-  selected = LICENSES_PAGE
-  sessionStorage.setItem(SELECTED_KEY, selected)
-  renderList()
-  renderEditor()
-})
+newBtn.addEventListener('click', () => select(''))
+usersBtn.addEventListener('click', () => select(USERS_PAGE))
+licensesBtn.addEventListener('click', () => select(LICENSES_PAGE))
 
 function renderList() {
+  usersBtn.className = selected === USERS_PAGE ? 'active' : ''
+  usersSummary.textContent = `${users.length} compte(s)`
   licensesBtn.className = selected === LICENSES_PAGE ? 'active' : ''
   const on = licenses.licenses.filter((l) => l.enabled).length
   licensesSummary.textContent = licenses.require_license
     ? `${on} / ${licenses.licenses.length} acceptée(s)`
     : 'sans restriction'
+  newBtn.classList.toggle('active', selected === '')
   list.replaceChildren(...profiles.map((p) => {
-    const btn = el('button', { type: 'button', className: p.key === selected ? 'active' : '' },
-      el('span', {}, `${p.icon} ${p.label}`.trim()),
-      el('small', {}, p.enabled ? `${p.queries.length} requête(s)` : 'désactivé'))
-    btn.addEventListener('click', () => {
-      selected = p.key
-      sessionStorage.setItem(SELECTED_KEY, selected)
-      renderList()
-      renderEditor()
-    })
+    const btn = el('button', { type: 'button', className: (p.key === selected ? 'active' : '') + (p.enabled ? '' : ' off') },
+      el('span', { className: 'side-emoji' }, p.icon || '🔎'),
+      el('span', { className: 'side-label' }, p.label,
+        el('small', {}, p.enabled ? `${p.queries.length} requête(s)` : 'désactivé')))
+    btn.addEventListener('click', () => select(p.key))
     return el('li', {}, btn)
   }))
+}
+
+function pageHead(title: Child, text?: string): HTMLElement {
+  return el('header', { className: 'page-head' }, el('h1', {}, title), text && el('p', {}, text))
+}
+
+// ---------- Utilisateurs ----------
+const dateFmt = new Intl.DateTimeFormat('fr-FR', { day: 'numeric', month: 'short', year: 'numeric' })
+const relFmt = new Intl.RelativeTimeFormat('fr-FR', { numeric: 'auto' })
+const day = (t: number) => dateFmt.format(new Date(t * 1000))
+function ago(t: number | null): string {
+  if (!t) return 'jamais'
+  const s = Math.round(Date.now() / 1000 - t)
+  if (s < 600) return 'à l\'instant'
+  if (s < 3600) return relFmt.format(-Math.round(s / 60), 'minute')
+  if (s < 86400) return relFmt.format(-Math.round(s / 3600), 'hour')
+  if (s < 30 * 86400) return relFmt.format(-Math.round(s / 86400), 'day')
+  return `le ${day(t)}`
+}
+
+function avatar(name: string): HTMLElement {
+  return el('span', { className: 'avatar' }, name.slice(0, 1).toUpperCase())
+}
+
+async function refreshUsers(status: HTMLElement, message = '') {
+  ;[users, invites] = await Promise.all([api<UserInfo[]>('GET', '/users'), api<AdminInvite[]>('GET', '/invites')])
+  renderList()
+  if (selected === USERS_PAGE) {
+    renderEditor()
+    if (message) flash(message)
+  } else if (message) {
+    status.textContent = message
+  }
+}
+
+function usersPanel(): HTMLElement {
+  const status = el('p', { className: 'status', role: 'status' })
+  const fail = (err: unknown) => {
+    status.textContent = err instanceof Error ? err.message : String(err)
+    status.className = 'status error'
+  }
+  const me = info.user?.id
+
+  // --- nouveau lien d'invitation ---
+  const asAdmin = el('input', { type: 'checkbox' })
+  const created = el('div', { className: 'invite-result' })
+  const createBtn = el('button', { type: 'button', className: 'primary' }, icon('share'), 'Créer un lien d\'invitation')
+  createBtn.addEventListener('click', async () => {
+    try {
+      const inv = await api<{ path: string; expires_at: number }>('POST', '/invites', { admin: asAdmin.checked })
+      const url = new URL(inv.path, location.origin).href
+      const input = el('input', { className: 'invite-url', value: url, readOnly: true })
+      input.addEventListener('focus', () => input.select())
+      const copy = el('button', { type: 'button', className: 'ghost' }, icon('copy'), 'Copier')
+      copy.addEventListener('click', () => navigator.clipboard.writeText(url).then(
+        () => { copy.lastChild!.textContent = 'Copié ✓' }, () => input.focus()))
+      ;[users, invites] = await Promise.all([api<UserInfo[]>('GET', '/users'), api<AdminInvite[]>('GET', '/invites')])
+      inviteList.replaceChildren(...inviteRows())
+      created.replaceChildren(el('div', { className: 'invite-link' }, input, copy),
+        el('small', { className: 'dim' }, `${asAdmin.checked ? 'Compte administrateur — ' : ''}une seule inscription, valable jusqu'au ${day(inv.expires_at)}.`))
+    } catch (err) {
+      fail(err)
+    }
+  })
+
+  // --- comptes ---
+  const userRow = (u: UserInfo): HTMLElement => {
+    const actions = el('div', { className: 'user-actions' })
+    const row = el('li', { className: 'user-row' },
+      avatar(u.login),
+      el('div', {},
+        el('span', { className: 'user-name' }, u.login,
+          u.is_admin ? el('span', { className: 'badge' }, 'Admin') : null,
+          u.id === me ? el('span', { className: 'badge soft' }, 'vous') : null),
+        el('span', { className: 'user-meta' },
+          [`Inscrit le ${day(u.created_at)}`, u.invited_by ? `invité par ${u.invited_by}` : null,
+            `vu ${ago(u.last_seen)}`, `${u.sessions} appareil(s) connecté(s)`].filter(Boolean).join(' · '))),
+      actions)
+
+    const toggle = el('button', { type: 'button', className: 'ghost', disabled: u.id === me },
+      u.is_admin ? 'Retirer admin' : 'Rendre admin')
+    toggle.addEventListener('click', async () => {
+      try {
+        users = await api<UserInfo[]>('PATCH', `/users/${u.id}`, { is_admin: !u.is_admin })
+        await refreshUsers(status, u.is_admin ? `${u.login} n'est plus administrateur.` : `${u.login} est maintenant administrateur.`)
+      } catch (err) {
+        fail(err)
+      }
+    })
+
+    const passBtn = el('button', { type: 'button', className: 'ghost' }, 'Mot de passe')
+    passBtn.addEventListener('click', () => {
+      if (row.querySelector('.user-form')) return row.querySelector<HTMLInputElement>('.user-form input')?.focus()
+      const pass = el('input', { type: 'password', placeholder: 'Nouveau mot de passe', minLength: 8, maxLength: 128, required: true, autocomplete: 'new-password' })
+      const save = el('button', { type: 'submit', className: 'primary small' }, 'Enregistrer')
+      const cancel = el('button', { type: 'button', className: 'ghost small' }, 'Annuler')
+      const form = el('form', { className: 'user-form' }, pass, save, cancel,
+        el('small', { className: 'dim' }, 'Au moins 8 caractères. Le compte sera déconnecté de tous ses appareils.'))
+      cancel.addEventListener('click', () => form.remove())
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault()
+        try {
+          await api('PATCH', `/users/${u.id}`, { password: pass.value })
+          await refreshUsers(status, `Mot de passe de ${u.login} changé.`)
+        } catch (err) {
+          fail(err)
+        }
+      })
+      row.append(form)
+      pass.focus()
+    })
+
+    const del = el('button', { type: 'button', className: 'ghost danger', disabled: u.id === me }, icon('trash'), 'Supprimer')
+    del.addEventListener('click', async () => {
+      if (!confirm(`Supprimer le compte « ${u.login} » ? Il sera déconnecté et ne pourra plus se connecter.`)) return
+      try {
+        await api('DELETE', `/users/${u.id}`)
+        await refreshUsers(status, `Compte ${u.login} supprimé.`)
+      } catch (err) {
+        fail(err)
+      }
+    })
+    if (u.id === me) toggle.title = del.title = 'Impossible sur votre propre compte'
+    actions.append(toggle, passBtn, del)
+    return row
+  }
+
+  // --- invitations ---
+  const inviteList = el('ul', { className: 'invite-list' })
+  const inviteRows = (): HTMLElement[] => {
+    if (!invites.length) return [el('li', { className: 'dim' }, 'Aucune invitation.')]
+    return invites.map((i) => {
+      const expired = !i.used_by && i.expires_at !== null && i.expires_at * 1000 < Date.now()
+      const state = i.used_by ? `utilisée par ${i.used_by}${i.used_at ? ` le ${day(i.used_at)}` : ''}`
+        : expired ? 'expirée' : `en attente, jusqu'au ${day(i.expires_at!)}`
+      const revoke = !i.used_by && !expired ? el('button', { type: 'button', className: 'ghost danger small' }, 'Révoquer') : null
+      revoke?.addEventListener('click', async () => {
+        try {
+          await api('DELETE', `/invites/${i.id}`)
+          await refreshUsers(status, 'Invitation révoquée : le lien ne fonctionne plus.')
+        } catch (err) {
+          fail(err)
+        }
+      })
+      return el('li', { className: `invite-row ${i.used_by ? 'used' : expired ? 'expired' : 'pending'}` },
+        el('span', {}, `Lien du ${day(i.created_at)}`, i.admin ? ' ' : '', i.admin ? el('span', { className: 'badge' }, 'Admin') : null,
+          el('br'), el('small', {}, `créé par ${i.created_by ?? 'l\'administration'} · ${state}`)),
+        revoke)
+    })
+  }
+  inviteList.replaceChildren(...inviteRows())
+
+  document.title = 'Utilisateurs — Administration GetBook'
+  return el('div', {},
+    pageHead('Utilisateurs', 'Comptes qui ont accès à l\'application. On ne s\'inscrit que par un lien d\'invitation à usage unique.'),
+    status,
+    el('section', { className: 'panel' },
+      el('h2', {}, 'Inviter quelqu\'un'),
+      el('div', { className: 'invite-new' }, createBtn,
+        el('label', { className: 'field checkbox' }, asAdmin, el('span', {}, 'Compte administrateur'))),
+      created),
+    el('section', { className: 'panel' },
+      el('h2', {}, `Comptes (${users.length})`),
+      el('ul', { className: 'user-list' }, ...users.map(userRow))),
+    el('section', { className: 'panel' }, el('h2', {}, 'Invitations'), inviteList))
 }
 
 // ---------- Éditeur ----------
@@ -207,6 +398,7 @@ function field(label: string, input: HTMLElement, hint?: string): HTMLElement {
 }
 
 function renderEditor() {
+  if (selected === USERS_PAGE) return editor.replaceChildren(usersPanel())
   if (selected === LICENSES_PAGE) return editor.replaceChildren(licensesPanel())
   const isNew = selected === ''
   const p: LinkProfile = structuredClone(isNew ? EMPTY : profiles.find((x) => x.key === selected) ?? EMPTY)
@@ -214,7 +406,7 @@ function renderEditor() {
   const key = el('input', { value: p.key, required: true, pattern: '[a-z0-9][a-z0-9\\-]{0,30}', placeholder: 'ex. bd' })
   if (!isNew) key.readOnly = true
   const label = el('input', { value: p.label, required: true, maxLength: 40, placeholder: 'ex. BD numérique' })
-  const icon = el('input', { value: p.icon, maxLength: 8, className: 'narrow' })
+  const iconInput = el('input', { value: p.icon, maxLength: 8, className: 'narrow' })
   const order = el('input', { type: 'number', value: String(p.order), className: 'narrow' })
   const enabled = el('input', { type: 'checkbox', checked: p.enabled })
   const queries = el('textarea', { value: p.queries.join('\n'), rows: 5, spellcheck: false })
@@ -259,7 +451,7 @@ function renderEditor() {
 
   const lines = (t: HTMLTextAreaElement) => t.value.split('\n').map((l) => l.trim()).filter(Boolean)
   const read = (): LinkProfile => ({
-    key: key.value.trim(), label: label.value.trim(), icon: icon.value.trim(), enabled: enabled.checked,
+    key: key.value.trim(), label: label.value.trim(), icon: iconInput.value.trim(), enabled: enabled.checked,
     order: Number(order.value) || 0, queries: lines(queries), mode: mode.value as LinkProfile['mode'],
     language: language.value.trim() || 'auto', categories: categories.value.trim() || 'general',
     engines: engines.value.trim(), max_results: Number(maxResults.value) || 15,
@@ -270,8 +462,8 @@ function renderEditor() {
 
   const status = el('p', { className: 'status', role: 'status' })
   const form = el('form', { className: 'profile-form' })
-  const saveBtn = el('button', { type: 'submit' }, isNew ? 'Créer' : 'Enregistrer')
-  const deleteBtn = !isNew && el('button', { type: 'button', className: 'danger' }, 'Supprimer')
+  const saveBtn = el('button', { type: 'submit', className: 'primary' }, isNew ? 'Créer le type' : 'Enregistrer')
+  const deleteBtn = !isNew && el('button', { type: 'button', className: 'ghost danger' }, icon('trash'), 'Supprimer')
 
   form.addEventListener('submit', async (e) => {
     e.preventDefault()
@@ -303,36 +495,38 @@ function renderEditor() {
   })
 
   form.append(...([
-    el('h2', {}, isNew ? 'Nouveau type de recherche'
-      : el('span', { className: 'editing' }, 'Réglages du type ', el('strong', {}, `${p.icon} ${p.label}`.trim()))),
+    pageHead(isNew ? 'Nouveau type de recherche' : `${p.icon} ${p.label}`.trim(),
+      'Chaque type actif est un bouton de la page livre : il cherche le livre sur le web (SearXNG) avec les requêtes ci-dessous.'),
     !info.searxng && el('p', { className: 'warning' }, "SearXNG n'est pas configuré (SEARXNG_URL) : les boutons ne s'affichent pas dans l'app."),
-    el('div', { className: 'row' },
-      field('Libellé du bouton', label),
-      field('Icône', icon),
-      field('Identifiant', key, isNew ? 'minuscules, chiffres, tirets' : 'non modifiable'),
-      field('Ordre', order),
-      el('label', { className: 'field checkbox' }, enabled, el('span', {}, 'Actif'))),
-    el('fieldset', {},
+    el('fieldset', { className: 'panel' },
+      el('legend', {}, 'Bouton'),
+      el('div', { className: 'row' },
+        field('Libellé du bouton', label),
+        field('Icône', iconInput),
+        field('Identifiant', key, isNew ? 'minuscules, chiffres, tirets' : 'non modifiable'),
+        field('Ordre', order),
+        el('label', { className: 'field checkbox' }, enabled, el('span', {}, 'Actif')))),
+    el('fieldset', { className: 'panel' },
       el('legend', {}, 'Requêtes'),
       field('Une requête par ligne (mots-clés libres + variables)', queries,
         'Guillemets = expression exacte. Une variable vide est ignorée.'),
       chips,
       field('Exécution', mode)),
-    el('fieldset', {},
+    el('fieldset', { className: 'panel' },
       el('legend', {}, 'Options SearXNG'),
       el('div', { className: 'row' },
         field('Langue', language, 'auto = langue de l\'app, ou fr, en…'),
         field('Catégories', categories, 'ex. general, videos'),
         field('Moteurs', engines, 'ex. duckduckgo,bing,qwant'),
         field('Résultats max', maxResults))),
-    el('fieldset', {},
+    el('fieldset', { className: 'panel' },
       el('legend', {}, 'Sites'),
       el('div', { className: 'row' },
         field('Sites autorisés uniquement', only, 'vide = tous les sites ; sinon seuls ceux-ci sont affichés'),
         field('Sites mis en avant (dans cet ordre)', prefer, 'un domaine par ligne, ex. audible.fr'),
         field('Sites exclus', exclude, 'un domaine par ligne ; les sites pirates sont toujours exclus')),
       siteHint),
-    el('fieldset', {},
+    el('fieldset', { className: 'panel' },
       el('legend', {}, 'Durée'),
       el('div', { className: 'row' },
         field('Minimum (min)', minDuration, '0 = aucun filtre'),
@@ -345,6 +539,7 @@ function renderEditor() {
     status,
     testPanel(read),
   ] as Child[]).filter((c): c is Node => !!c))
+  document.title = `${isNew ? 'Nouveau type' : p.label} — Administration GetBook`
   editor.replaceChildren(form)
   checkSites()
 }
@@ -393,7 +588,7 @@ function licensesPanel(): HTMLElement {
     const description = el('input', { value: l?.description ?? '', maxLength: 200, placeholder: 'description (facultatif)' })
     const markers = el('textarea', { value: l?.markers.join('\n') ?? '', rows: 2, spellcheck: false, required: true,
       placeholder: 'textes qui la désignent, un par ligne\nex. gnu free documentation license' })
-    const remove = el('button', { type: 'button', className: 'danger small', title: 'Supprimer' }, 'Supprimer')
+    const remove = el('button', { type: 'button', className: 'ghost danger small', title: 'Supprimer' }, 'Supprimer')
     const entry: CustomRow = {
       row: el('tr', {},
         el('td', {}, el('div', { className: 'custom-license' },
@@ -415,7 +610,7 @@ function licensesPanel(): HTMLElement {
   }
   licenses.licenses.filter((l) => l.custom).forEach((l) => addCustom(l))
   customEmpty.hidden = customRows.length > 0
-  const addBtn = el('button', { type: 'button', className: 'secondary' }, '+ Ajouter une licence')
+  const addBtn = el('button', { type: 'button', className: 'ghost' }, '+ Ajouter une licence')
   addBtn.addEventListener('click', () => addCustom())
 
   const readRules = () => {
@@ -459,31 +654,32 @@ function licensesPanel(): HTMLElement {
     : el('p', { className: 'muted' }, 'Aucun lien vérifié pour le moment.')
 
   form.append(
-    el('h2', {}, el('span', { className: 'editing' }, 'Réglages ', el('strong', {}, '⚖️ Licences'))),
-    el('p', { className: 'hint' },
+    pageHead('⚖️ Licences',
       'Le bouton ⬇ Télécharger est proposé sur tous les liens des sites pris en charge, sans condition ' +
       'de licence ; la licence déclarée par la source est affichée à côté. Les réglages ci-dessous ne ' +
       "servent qu'à restreindre ce bouton si nécessaire."),
-    el('label', { className: 'field checkbox' }, requireLicense,
-      el('span', {}, 'Ne proposer le téléchargement que pour les licences acceptées')),
-    el('p', { className: 'hint' },
-      "Décoché (par défaut), tous les liens sont téléchargeables. Coché, le bouton n'apparaît que si la " +
-      'licence déclarée par la source fait partie des licences cochées ci-dessous.'),
-    el('fieldset', {},
+    el('section', { className: 'panel' },
+      el('label', { className: 'field checkbox flush' }, requireLicense,
+        el('span', {}, 'Ne proposer le téléchargement que pour les licences acceptées')),
+      el('p', { className: 'hint' },
+        "Décoché (par défaut), tous les liens sont téléchargeables. Coché, le bouton n'apparaît que si la " +
+        'licence déclarée par la source fait partie des licences cochées ci-dessous.')),
+    el('fieldset', { className: 'panel' },
       el('legend', {}, 'Licences acceptées'),
-      el('table', { className: 'licenses' }, el('tbody', {}, ...builtin.map((r) => r.row)))),
-    el('fieldset', {},
+      el('div', { className: 'table-wrap' }, el('table', { className: 'licenses' }, el('tbody', {}, ...builtin.map((r) => r.row))))),
+    el('fieldset', { className: 'panel' },
       el('legend', {}, 'Licences ajoutées'),
       el('p', { className: 'hint' },
         "Une autre licence libre (GNU FDL, Licence Ouverte, WTFPL…) : elle est reconnue quand la licence " +
         "déclarée par la source contient l'un de ses textes. Les licences non libres sont refusées."),
-      el('table', { className: 'licenses' }, customBody),
+      el('div', { className: 'table-wrap' }, el('table', { className: 'licenses' }, customBody)),
       customEmpty,
       addBtn),
-    el('div', { className: 'actions' }, el('button', { type: 'submit' }, 'Enregistrer')),
+    el('div', { className: 'actions' }, el('button', { type: 'submit', className: 'primary' }, 'Enregistrer')),
     status,
-    el('fieldset', {}, el('legend', {}, 'Licences rencontrées'), seen),
+    el('fieldset', { className: 'panel' }, el('legend', {}, 'Licences rencontrées'), el('div', { className: 'table-wrap' }, seen)),
   )
+  document.title = 'Licences — Administration GetBook'
   return form
 }
 
@@ -493,7 +689,7 @@ let lastTestBook = ''
 function testPanel(read: () => LinkProfile): HTMLElement {
   const bookId = el('input', { value: lastTestBook, placeholder: 'ISBN ou identifiant, ex. 9782221243626' })
   const lang = el('input', { value: 'fr', className: 'narrow', maxLength: 5 })
-  const btn = el('button', { type: 'button', className: 'secondary' }, 'Tester')
+  const btn = el('button', { type: 'button', className: 'ghost' }, 'Tester')
   const out = el('div', { className: 'test-output' })
 
   btn.addEventListener('click', async () => {
@@ -511,7 +707,7 @@ function testPanel(read: () => LinkProfile): HTMLElement {
       out.replaceChildren(el('p', { className: 'status error' }, err instanceof Error ? err.message : String(err)))
     }
   })
-  return el('fieldset', { className: 'test' },
+  return el('fieldset', { className: 'panel test' },
     el('legend', {}, 'Tester (sans enregistrer)'),
     el('div', { className: 'row' }, field('Livre', bookId), field('Langue', lang), el('div', { className: 'field end' }, btn)),
     out)

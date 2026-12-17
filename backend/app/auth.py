@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS users (
     password   TEXT NOT NULL,          -- scrypt$n$r$p$sel$empreinte
     is_admin   INTEGER NOT NULL DEFAULT 0,
     invited_by INTEGER,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    last_seen  REAL                    -- dernière utilisation de l'app (à 5 min près)
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token      TEXT PRIMARY KEY,       -- SHA-256 du jeton du cookie
@@ -123,6 +124,31 @@ class InviteInfo(BaseModel):
     used_at: float | None = None
 
 
+class UserInfo(BaseModel):
+    id: int
+    login: str
+    is_admin: bool
+    created_at: float
+    last_seen: float | None
+    invited_by: str | None
+    sessions: int  # appareils connectés
+
+
+class UserUpdate(BaseModel):
+    is_admin: bool | None = None
+    password: str | None = Field(default=None, min_length=8, max_length=128)  # nouveau mot de passe
+
+
+class AdminInvite(BaseModel):
+    id: str  # empreinte du jeton (le jeton lui-même n'est pas gardé)
+    created_by: str | None  # None : administration
+    admin: bool
+    created_at: float
+    expires_at: float | None
+    used_by: str | None
+    used_at: float | None
+
+
 class AuthError(Exception):
     def __init__(self, status: int, detail: str) -> None:
         super().__init__(detail)
@@ -133,6 +159,8 @@ class Accounts:
     def __init__(self, db: Database) -> None:
         self.db = db
         db.conn.executescript(SCHEMA)
+        if "last_seen" not in {r["name"] for r in db.conn.execute("PRAGMA table_info(users)")}:
+            db.conn.execute("ALTER TABLE users ADD COLUMN last_seen REAL")
         self._cache: dict[str, tuple[User, float]] = {}  # session → (compte, vérifié jusqu'à)
         self._failures: dict[str, deque[float]] = {}  # adresse IP → échecs de connexion récents
 
@@ -163,10 +191,12 @@ class Accounts:
     def _session_user(self, token: str) -> User | None:
         now = time.time()
         row = self.db.conn.execute(
-            "SELECT u.id, u.login, u.is_admin, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id"
+            "SELECT u.id, u.login, u.is_admin, u.last_seen, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id"
             " WHERE s.token = ? AND s.expires_at > ?", (digest(token), now)).fetchone()
         if not row:
             return None
+        if (row["last_seen"] or 0) < now - 300:
+            self.db.conn.execute("UPDATE users SET last_seen = ? WHERE id = ?", (now, row["id"]))
         if row["expires_at"] - now < SESSION_TTL / 2:  # session prolongée tant qu'elle sert
             self.db.conn.execute("UPDATE sessions SET expires_at = ? WHERE token = ?",
                                  (now + SESSION_TTL, digest(token)))
@@ -224,12 +254,13 @@ class Accounts:
         row = await self.db.run(self._invite_row, token)
         return InviteCheck(valid=bool(row), admin=bool(row and row["admin"]))
 
-    async def invite(self, user: User) -> NewInvite:
+    async def invite(self, user: User | None, admin: bool = False) -> NewInvite:
+        """Nouveau lien d'inscription à usage unique (user None : créé depuis l'administration)."""
         token = secrets.token_urlsafe(24)
         now = time.time()
         await self.db.run(lambda: self.db.conn.execute(
-            "INSERT INTO invites (token, created_by, admin, created_at, expires_at) VALUES (?, ?, 0, ?, ?)",
-            (digest(token), user.id, now, now + INVITE_TTL)))
+            "INSERT INTO invites (token, created_by, admin, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+            (digest(token), user.id if user else None, int(admin), now, now + INVITE_TTL)))
         return NewInvite(token=token, path=f"/inscription/{token}", expires_at=now + INVITE_TTL)
 
     async def invites(self, user: User) -> list[InviteInfo]:
@@ -261,6 +292,75 @@ class Accounts:
             raise AuthError(422, "Les mots de passe ne correspondent pas")
         password_hash = await asyncio.to_thread(hash_password, reg.password)
         return await self.db.run(self._register, reg, password_hash)
+
+    # --- administration des comptes ---
+    def _users(self) -> list[UserInfo]:
+        rows = self.db.conn.execute(
+            "SELECT u.id, u.login, u.is_admin, u.created_at, u.last_seen, i.login AS invited_by,"
+            " (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ?) AS sessions"
+            " FROM users u LEFT JOIN users i ON i.id = u.invited_by ORDER BY u.created_at", (time.time(),)).fetchall()
+        return [UserInfo(**{**dict(r), "is_admin": bool(r["is_admin"])}) for r in rows]
+
+    async def users(self) -> list[UserInfo]:
+        return await self.db.run(self._users)
+
+    def _admins_left(self, without: int) -> int:
+        return self.db.conn.execute("SELECT COUNT(*) FROM users WHERE is_admin = 1 AND id != ?", (without,)).fetchone()[0]
+
+    def _update_user(self, uid: int, change: UserUpdate, password_hash: str | None, actor: User | None) -> None:
+        def work() -> None:
+            c = self.db.conn
+            row = c.execute("SELECT is_admin FROM users WHERE id = ?", (uid,)).fetchone()
+            if not row:
+                raise AuthError(404, "Compte inconnu")
+            if change.is_admin is False and row["is_admin"]:
+                if actor and actor.id == uid:
+                    raise AuthError(409, "Vous ne pouvez pas retirer vos propres droits d'administration")
+                if not self._admins_left(uid):
+                    raise AuthError(409, "Il faut garder au moins un compte administrateur")
+            if change.is_admin is not None:
+                c.execute("UPDATE users SET is_admin = ? WHERE id = ?", (int(change.is_admin), uid))
+            if password_hash:
+                c.execute("UPDATE users SET password = ? WHERE id = ?", (password_hash, uid))
+                c.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))  # reconnexion obligatoire
+        self.db._tx(work)
+        self._cache.clear()
+
+    async def update_user(self, uid: int, change: UserUpdate, actor: User | None) -> list[UserInfo]:
+        password_hash = await asyncio.to_thread(hash_password, change.password) if change.password else None
+        await self.db.run(self._update_user, uid, change, password_hash, actor)
+        return await self.users()
+
+    def _delete_user(self, uid: int, actor: User | None) -> None:
+        def work() -> None:
+            c = self.db.conn
+            row = c.execute("SELECT is_admin FROM users WHERE id = ?", (uid,)).fetchone()
+            if not row:
+                raise AuthError(404, "Compte inconnu")
+            if actor and actor.id == uid:
+                raise AuthError(409, "Vous ne pouvez pas supprimer votre propre compte")
+            if row["is_admin"] and not self._admins_left(uid):
+                raise AuthError(409, "Il faut garder au moins un compte administrateur")
+            c.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+            c.execute("DELETE FROM invites WHERE created_by = ? AND used_by IS NULL", (uid,))
+            c.execute("DELETE FROM users WHERE id = ?", (uid,))
+        self.db._tx(work)
+        self._cache.clear()
+
+    async def delete_user(self, uid: int, actor: User | None) -> None:
+        await self.db.run(self._delete_user, uid, actor)
+
+    async def all_invites(self) -> list[AdminInvite]:
+        rows = await self.db.run(lambda: self.db.conn.execute(
+            "SELECT i.token AS id, c.login AS created_by, i.admin, i.created_at, i.expires_at, u.login AS used_by,"
+            " i.used_at FROM invites i LEFT JOIN users c ON c.id = i.created_by LEFT JOIN users u ON u.id = i.used_by"
+            " WHERE NOT (i.created_by IS NULL AND i.admin = 1 AND i.used_by IS NULL)"  # jeton du premier compte
+            " ORDER BY i.created_at DESC LIMIT 200").fetchall())
+        return [AdminInvite(**{**dict(r), "admin": bool(r["admin"])}) for r in rows]
+
+    async def revoke_invite(self, invite_id: str) -> bool:
+        return await self.db.run(lambda: self.db.conn.execute(
+            "DELETE FROM invites WHERE token = ? AND used_by IS NULL", (invite_id,)).rowcount > 0)
 
     def clear(self) -> None:
         """Supprime tous les comptes (tests)."""

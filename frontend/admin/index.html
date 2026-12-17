@@ -2,42 +2,56 @@
 <html lang="fr">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="robots" content="noindex" />
-    <title>GetBook — Administration</title>
+    <meta name="theme-color" content="#101217" />
+    <title>Administration — GetBook</title>
   </head>
   <body>
-    <header class="topbar">
-      <a href="/" class="brand">GetBook <small>administration</small></a>
-      <button id="logout" class="ghost" hidden>Se déconnecter</button>
-    </header>
-
-    <main id="login-view" class="login" hidden>
-      <form id="login-form">
-        <h1>Administration</h1>
-        <label>Mot de passe
-          <input id="password" type="password" autocomplete="current-password" required />
-        </label>
-        <button type="submit">Se connecter</button>
-        <p id="login-error" class="error" role="alert"></p>
-        <p class="hint">Ou <a href="/">connectez-vous à l'application</a> avec un compte administrateur, puis revenez ici.</p>
-      </form>
+    <!-- Sans compte administrateur connecté : mot de passe ADMIN_PASSWORD -->
+    <main id="login-view" class="auth" hidden>
+      <div class="auth-card">
+        <div class="auth-brand"><img src="/logo.svg" alt="" width="40" height="40" /><span>GetBook</span><small class="badge">Admin</small></div>
+        <form id="login-form" class="auth-form">
+          <h1>Administration</h1>
+          <p class="auth-note">Connectez-vous à <a href="/">l'application</a> avec un compte administrateur, puis revenez ici. Ou utilisez le mot de passe d'administration du serveur :</p>
+          <label class="field"><span>Mot de passe</span>
+            <input id="password" type="password" autocomplete="current-password" required />
+          </label>
+          <p id="login-error" class="auth-error" role="alert"></p>
+          <button type="submit" class="primary">Se connecter</button>
+        </form>
+      </div>
     </main>
 
-    <main id="admin-view" class="admin" hidden>
-      <aside>
-        <h2>Types de recherche web</h2>
-        <p class="hint">Chaque type actif est un bouton de la page livre (recherche via SearXNG).</p>
-        <ul id="profile-list" class="profile-list"></ul>
-        <button id="new-profile" class="secondary">+ Nouveau type</button>
-        <h2>Téléchargements</h2>
-        <p class="hint">Bouton ⬇ Télécharger (yt-dlp) : licences déclarées par les sources, restriction facultative.</p>
-        <ul class="profile-list">
-          <li><button id="licenses-btn" type="button"><span>⚖️ Licences</span><small id="licenses-summary"></small></button></li>
-        </ul>
-      </aside>
-      <section id="editor" class="editor"></section>
-    </main>
+    <div id="admin-view" class="admin-app" hidden>
+      <nav class="admin-side" aria-label="Administration">
+        <a href="/" class="brand"><img src="/logo.svg" alt="" width="32" height="32" /><span>GetBook</span><small class="badge">Admin</small></a>
+        <div class="side-group">
+          <p class="side-title">Comptes</p>
+          <ul class="side-nav">
+            <li><button id="users-btn" type="button"><span data-icon="user"></span><span class="side-label">Utilisateurs<small id="users-summary"></small></span></button></li>
+          </ul>
+        </div>
+        <div class="side-group">
+          <p class="side-title">Recherche web <small>boutons de la page livre</small></p>
+          <ul id="profile-list" class="side-nav"></ul>
+          <button id="new-profile" type="button" class="side-add">+ Nouveau type</button>
+        </div>
+        <div class="side-group">
+          <p class="side-title">Téléchargements</p>
+          <ul class="side-nav">
+            <li><button id="licenses-btn" type="button"><span class="side-emoji">⚖️</span><span class="side-label">Licences<small id="licenses-summary"></small></span></button></li>
+          </ul>
+        </div>
+        <div class="side-foot">
+          <span id="whoami" class="whoami"></span>
+          <a href="/" class="side-link"><span data-icon="backArrow"></span><span>Retour à l'app</span></a>
+          <button id="logout" type="button" class="side-link" hidden><span data-icon="logout"></span><span>Se déconnecter</span></button>
+        </div>
+      </nav>
+      <main id="editor" class="admin-main"></main>
+    </div>
 
     <script type="module" src="/src/admin.ts"></script>
   </body>

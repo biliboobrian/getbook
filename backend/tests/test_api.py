@@ -1299,3 +1299,53 @@ def test_password_hashed():
     h = hash_password("motdepasse")
     assert "motdepasse" not in h and h.startswith("scrypt$")
     assert check_password("motdepasse", h) and not check_password("autre", h)
+
+
+def test_admin_manages_users(client):
+    c = client(signed_in=False)
+    sign_in(c, "chef", admin=True)
+    me = c.get("/api/admin/info").json()["user"]
+    assert me["login"] == "chef" and me["is_admin"]
+    # invitation créée depuis l'administration, puis utilisée
+    inv = c.post("/api/admin/invites", json={}).json()
+    bob = TestClient(app)
+    assert _register(bob, inv["token"], "bob").status_code == 200
+    users = {u["login"]: u for u in c.get("/api/admin/users").json()}
+    assert set(users) == {"chef", "bob"} and users["bob"]["invited_by"] == "chef"
+    assert users["bob"]["sessions"] == 1 and not users["bob"]["is_admin"]
+    invites = c.get("/api/admin/invites").json()
+    assert invites[0]["used_by"] == "bob" and invites[0]["created_by"] == "chef"
+    bob_id, chef_id = users["bob"]["id"], users["chef"]["id"]
+
+    # droits d'administration
+    assert bob.get("/api/admin/users").status_code == 403
+    r = c.patch(f"/api/admin/users/{bob_id}", json={"is_admin": True})
+    assert {u["login"]: u["is_admin"] for u in r.json()} == {"chef": True, "bob": True}
+    assert bob.get("/api/admin/users").status_code == 200  # pris en compte tout de suite
+    assert c.patch(f"/api/admin/users/{chef_id}", json={"is_admin": False}).status_code == 409  # soi-même
+    assert bob.patch(f"/api/admin/users/{chef_id}", json={"is_admin": False}).status_code == 200
+    assert bob.patch(f"/api/admin/users/{bob_id}", json={"is_admin": False}).status_code == 409
+
+    # nouveau mot de passe : les sessions du compte sont fermées
+    assert bob.patch(f"/api/admin/users/{chef_id}", json={"password": "court"}).status_code == 422
+    assert bob.patch(f"/api/admin/users/{chef_id}", json={"password": "nouveaumotdepasse"}).status_code == 200
+    assert c.get("/api/downloads").status_code == 401
+    assert c.post("/api/auth/login", json={"login": "chef", "password": "nouveaumotdepasse"}).status_code == 200
+
+    # suppression : session fermée, compte inconnu ; pas soi-même
+    assert bob.delete(f"/api/admin/users/{bob_id}").status_code == 409
+    assert bob.delete(f"/api/admin/users/{chef_id}").status_code == 204
+    assert c.get("/api/downloads").status_code == 401
+    assert [u["login"] for u in bob.get("/api/admin/users").json()] == ["bob"]
+
+
+def test_admin_revokes_invite(client):
+    c = client(signed_in=False)
+    sign_in(c, "chef", admin=True)
+    inv = c.post("/api/admin/invites", json={"admin": True}).json()
+    assert c.get(f"/api/auth/invites/{inv['token']}").json() == {"valid": True, "admin": True}
+    [pending] = [i for i in c.get("/api/admin/invites").json() if not i["used_by"]]
+    assert pending["admin"] and pending["used_by"] is None
+    assert c.delete(f"/api/admin/invites/{pending['id']}").status_code == 204
+    assert c.get(f"/api/auth/invites/{inv['token']}").json()["valid"] is False
+    assert c.delete(f"/api/admin/invites/{pending['id']}").status_code == 404
