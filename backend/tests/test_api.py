@@ -791,6 +791,9 @@ def test_admin_test_unsaved_profile(client, monkeypatch):
     assert body["book"]["title"] == "L'Étranger"
     assert body["links"]["queries"][0]["query"] == "L'Étranger Gallimard 1942 9782070360024"
     assert c.get("/api/admin/profiles", headers=ADMIN).json()[-1]["key"] != "essai"  # non enregistré
+    # un titre / auteur au lieu d'un identifiant : 1er livre trouvé
+    r = c.post("/api/admin/test", json={"book_id": "camus étranger", "profile": draft}, headers=ADMIN)
+    assert r.status_code == 200 and r.json()["book"]["title"] == "L'Étranger"
 
 
 def test_render_placeholders():

@@ -454,7 +454,7 @@ class AdminInfo(BaseModel):
 
 
 class TestRequest(BaseModel):
-    book_id: str = Field(min_length=1, max_length=80)
+    book_id: str = Field(min_length=1, max_length=300)  # ISBN, identifiant, ou titre / auteur
     lang: str = Field(default="fr", max_length=5)
     profile: LinkProfile
 
@@ -574,7 +574,18 @@ async def admin_test(request: Request, body: TestRequest) -> TestResponse:
     """Essaie un type de recherche (même non enregistré) sur un livre, sans cache."""
     if not settings.searxng_url:
         raise HTTPException(status_code=503, detail="SearXNG n'est pas configuré (SEARXNG_URL)")
-    book = await _book_for_links(request, body.book_id, body.lang)
+    book = None
+    if len(body.book_id) <= 80:
+        try:
+            book = await _book_for_links(request, body.book_id.strip(), body.lang)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+    if book is None:  # pas un identifiant : titre / auteur, 1er livre trouvé
+        found = await find_books(request.app, body.book_id, body.lang or None, 1, 5)
+        if not found or not found[0]:
+            raise HTTPException(status_code=404, detail=f"Aucun livre trouvé pour « {body.book_id} »")
+        book = found[0][0]
     try:
         links = await searxng.run_profile(request.app.state.http, settings.searxng_url, book,
                                           body.profile, body.lang)

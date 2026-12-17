@@ -769,13 +769,15 @@ function licensesPanel(): HTMLElement {
 let lastTestBook = ''
 
 function testPanel(read: () => LinkProfile): HTMLElement {
-  const bookId = el('input', { value: lastTestBook, placeholder: 'ISBN ou identifiant, ex. 9782221243626' })
+  const bookId = el('input', { value: lastTestBook, placeholder: 'Titre, auteur ou ISBN, ex. Les Évadées Marc Levy' })
   const lang = el('input', { value: 'fr', className: 'narrow', maxLength: 5 })
   const btn = el('button', { type: 'button', className: 'ghost' }, 'Tester')
   const out = el('div', { className: 'test-output' })
 
   btn.addEventListener('click', async () => {
-    const id = bookId.value.replace(/[\s-]/g, '').trim() || bookId.value.trim()
+    // ISBN tapé avec espaces ou tirets : nettoyé ; un titre reste tel quel
+    const raw = bookId.value.trim()
+    const id = /^[\d\s-]{10,17}[\dXx]?$/.test(raw) ? raw.replace(/[\s-]/g, '') : raw
     if (!id) return bookId.focus()
     lastTestBook = bookId.value
     out.replaceChildren(el('p', { className: 'status' }, 'Recherche en cours…'))
