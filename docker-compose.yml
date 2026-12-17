@@ -8,6 +8,7 @@ services:
       GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY:-}
       CONTACT: ${CONTACT:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_SETUP_TOKEN: ${ADMIN_SETUP_TOKEN:-}   # lien du premier compte : /inscription/<jeton>
       # SearXNG est intégré à l'image (boutons Ebook / Audiobook) ; clé facultative
       SEARXNG_SECRET: ${SEARXNG_SECRET:-}
     volumes:

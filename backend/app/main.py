@@ -9,11 +9,13 @@ from typing import Annotated
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi import Path as PathParam
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .auth import COOKIE, SESSION_TTL, Accounts, AuthError, Credentials, InviteCheck, InviteInfo, NewInvite, \
+    Registration, User
 from .config import get_settings
 from .covers import CoverStore, localize
 from .db import Database
@@ -34,6 +36,10 @@ settings = get_settings()
 async def lifespan(app: FastAPI):
     data = Path(settings.data_dir)
     app.state.db = Database(data / "getbook.db")
+    app.state.accounts = Accounts(app.state.db)
+    setup_token = settings.admin_setup_token or secrets.token_urlsafe(24)
+    if await app.state.accounts.setup(setup_token):
+        log.warning("Aucun compte : créez le compte administrateur avec le lien /inscription/%s", setup_token)
     app.state.covers = CoverStore(app.state.db, data / "covers")
     app.state.downloads = Downloader(
         app.state.db, data / "downloads", max_bytes=settings.download_max_file_mb * 1024 * 1024,
@@ -51,6 +57,88 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="getbook", version="0.1.0", lifespan=lifespan)
+
+# ---------- comptes ----------
+# Toute l'API demande une session, sauf la connexion / l'inscription et l'administration
+# (qui a son propre contrôle : compte administrateur ou ADMIN_PASSWORD).
+PUBLIC_API = ("/api/health", "/api/auth/", "/api/admin/")
+
+
+@app.middleware("http")
+async def require_session(request: Request, call_next):
+    path = request.url.path
+    request.state.user = None
+    if path.startswith("/api/"):
+        request.state.user = await request.app.state.accounts.user(request.cookies.get(COOKIE))
+        if request.state.user is None and not path.startswith(PUBLIC_API):
+            return JSONResponse({"detail": "Connexion requise"}, status_code=401)
+    return await call_next(request)
+
+
+def current_user(request: Request) -> User:
+    if request.state.user is None:
+        raise HTTPException(status_code=401, detail="Connexion requise")
+    return request.state.user
+
+
+def _signed_in(request: Request, user: User, token: str) -> JSONResponse:
+    res = JSONResponse(user.model_dump())
+    res.set_cookie(COOKIE, token, max_age=SESSION_TTL, httponly=True, samesite="lax",
+                   secure=request.url.scheme == "https", path="/")
+    return res
+
+
+def _auth_error(exc: AuthError) -> HTTPException:
+    return HTTPException(status_code=exc.status, detail=exc.detail)
+
+
+@app.get("/api/auth/me", response_model=User)
+async def me(request: Request) -> User:
+    return current_user(request)
+
+
+@app.post("/api/auth/login", response_model=User)
+async def login(request: Request, creds: Credentials) -> JSONResponse:
+    try:
+        user, token = await request.app.state.accounts.login(creds, request.client.host if request.client else "")
+    except AuthError as exc:
+        raise _auth_error(exc) from exc
+    return _signed_in(request, user, token)
+
+
+@app.post("/api/auth/logout", status_code=204)
+async def logout(request: Request) -> Response:
+    await request.app.state.accounts.logout(request.cookies.get(COOKIE))
+    res = Response(status_code=204)
+    res.delete_cookie(COOKIE, path="/")
+    return res
+
+
+@app.get("/api/auth/invites/{token}", response_model=InviteCheck)
+async def check_invite(request: Request, token: Annotated[str, PathParam(max_length=100)]) -> InviteCheck:
+    """Lien d'inscription encore valable ? (page de création de compte)"""
+    return await request.app.state.accounts.check_invite(token)
+
+
+@app.post("/api/auth/register", response_model=User)
+async def register(request: Request, reg: Registration) -> JSONResponse:
+    """Création de compte avec un lien d'invitation (consommé), puis connexion."""
+    try:
+        user, token = await request.app.state.accounts.register(reg)
+    except AuthError as exc:
+        raise _auth_error(exc) from exc
+    return _signed_in(request, user, token)
+
+
+@app.post("/api/invites", response_model=NewInvite)
+async def new_invite(request: Request) -> NewInvite:
+    """Nouveau lien d'invitation, à usage unique, pour partager l'application."""
+    return await request.app.state.accounts.invite(current_user(request))
+
+
+@app.get("/api/invites", response_model=list[InviteInfo])
+async def my_invites(request: Request) -> list[InviteInfo]:
+    return await request.app.state.accounts.invites(current_user(request))
 
 
 @app.get("/api/health")
@@ -241,11 +329,16 @@ async def book_links(
 
 # ---------- administration ----------
 
-async def require_admin(authorization: Annotated[str | None, Header()] = None) -> None:
-    """Mot de passe ADMIN_PASSWORD, envoyé en « Authorization: Bearer … »."""
-    if not settings.admin_password:
-        raise HTTPException(status_code=503, detail="Administration désactivée (définir ADMIN_PASSWORD)")
+async def require_admin(request: Request, authorization: Annotated[str | None, Header()] = None) -> None:
+    """Compte administrateur connecté, ou mot de passe ADMIN_PASSWORD envoyé en
+    « Authorization: Bearer … »."""
+    if request.state.user is not None and request.state.user.is_admin:
+        return
     token = (authorization or "").removeprefix("Bearer ").strip()
+    if not settings.admin_password:
+        if request.state.user is not None:
+            raise HTTPException(status_code=403, detail="Réservé aux comptes administrateurs")
+        raise HTTPException(status_code=401, detail="Connectez-vous avec un compte administrateur")
     if not secrets.compare_digest(token.encode(), settings.admin_password.encode()):
         await asyncio.sleep(1)  # freine les essais de mot de passe
         raise HTTPException(status_code=401, detail="Mot de passe incorrect")

@@ -32,10 +32,84 @@ export class ApiError extends Error {
   }
 }
 
+// Session expirée / absente : l'app affiche la page de connexion
+let unauthorized: () => void = () => {}
+export function onUnauthorized(handler: () => void): void {
+  unauthorized = handler
+}
+
 async function get<T>(path: string): Promise<T> {
   const res = await fetch(`${API_URL}${path}`)
+  if (res.status === 401) unauthorized()
   if (!res.ok) throw new ApiError(res.status, `Erreur API (${res.status})`)
   return res.json()
+}
+
+/** Requête avec corps JSON ; le message d'erreur du serveur est repris s'il y en a un. */
+async function send<T>(method: string, path: string, body?: unknown, signedOut = false): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, {
+    method,
+    headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  if (res.status === 401 && !signedOut) unauthorized()
+  if (!res.ok) {
+    const detail = await res.json().then((d) => d.detail, () => null)
+    const message = typeof detail === 'string' ? detail
+      : Array.isArray(detail) ? detail.map((d: { msg: string }) => d.msg.replace(/^Value error, /, '')).join(' — ')
+        : `Erreur API (${res.status})`
+    throw new ApiError(res.status, message)
+  }
+  return res.status === 204 ? (undefined as T) : res.json()
+}
+
+// --- Comptes ---
+export interface User {
+  id: number
+  login: string
+  is_admin: boolean
+}
+export interface NewInvite {
+  token: string
+  path: string
+  expires_at: number
+}
+export interface InviteInfo {
+  created_at: number
+  expires_at: number | null
+  used_by: string | null
+  used_at: number | null
+}
+
+/** Compte connecté ; ApiError 401 sans session. */
+export async function currentUser(): Promise<User> {
+  const res = await fetch(`${API_URL}/api/auth/me`)
+  if (!res.ok) throw new ApiError(res.status, `Erreur API (${res.status})`)
+  return res.json()
+}
+
+export function login(login: string, password: string): Promise<User> {
+  return send('POST', '/api/auth/login', { login, password }, true)
+}
+
+export function logout(): Promise<void> {
+  return send('POST', '/api/auth/logout', undefined, true)
+}
+
+export function checkInvite(token: string): Promise<{ valid: boolean; admin: boolean }> {
+  return send('GET', `/api/auth/invites/${encodeURIComponent(token)}`, undefined, true)
+}
+
+export function register(token: string, login: string, password: string, passwordConfirm: string): Promise<User> {
+  return send('POST', '/api/auth/register', { token, login, password, password_confirm: passwordConfirm }, true)
+}
+
+export function createInvite(): Promise<NewInvite> {
+  return send('POST', '/api/invites')
+}
+
+export function listInvites(): Promise<InviteInfo[]> {
+  return get('/api/invites')
 }
 
 export function searchBooks(q: string, lang: string, page = 1): Promise<SearchResponse> {
@@ -198,24 +272,13 @@ export function checkMedia(url: string): Promise<MediaCheck> {
   return get(`/api/media/check?${new URLSearchParams({ url })}`)
 }
 
-export async function startDownload(url: string, book?: BookRef | null): Promise<DownloadJob> {
-  const res = await fetch(`${API_URL}/api/downloads`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, book: book ?? null }),
-  })
-  if (!res.ok) {
-    const detail = await res.json().then((d) => d.detail, () => null)
-    throw new ApiError(res.status, typeof detail === 'string' ? detail : `Erreur API (${res.status})`)
-  }
-  return res.json()
+export function startDownload(url: string, book?: BookRef | null): Promise<DownloadJob> {
+  return send('POST', '/api/downloads', { url, book: book ?? null })
 }
 
 /** Associe le livre d'origine à un fichier préparé sans (le premier livre trouvé est gardé). */
-export async function attachBook(id: string, book: BookRef): Promise<DownloadJob> {
-  const res = await fetch(`${API_URL}/api/downloads/${id}/book`, {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(book),
-  })
-  if (!res.ok) throw new ApiError(res.status, `Erreur API (${res.status})`)
-  return res.json()
+export function attachBook(id: string, book: BookRef): Promise<DownloadJob> {
+  return send('PUT', `/api/downloads/${id}/book`, book)
 }
 
 /** Vignette de la source (YouTube, archive.org), à défaut de jaquette du livre. */

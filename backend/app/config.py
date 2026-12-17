@@ -9,6 +9,9 @@ class Settings(BaseSettings):
     request_timeout: float = 10.0
     # Mot de passe de l'administration (/admin) ; vide = administration désactivée
     admin_password: str | None = None
+    # Jeton d'inscription du premier compte (administrateur), utilisable tant qu'aucun compte
+    # n'existe : /inscription/<jeton>. Vide = jeton aléatoire, écrit dans les logs au démarrage.
+    admin_setup_token: str | None = None
     # Instance SearXNG privée (boutons Ebook / Audiobook), ex. http://searxng:8080
     searxng_url: str | None = None
     web_links_ttl: int = 3 * 24 * 3600  # liens ebook / livre audio en cache

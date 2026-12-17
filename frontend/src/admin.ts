@@ -157,7 +157,7 @@ async function start() {
     api<AdminInfo>('GET', '/info'), api<LinkProfile[]>('GET', '/profiles'), api<LicensesAdmin>('GET', '/licenses')])
   loginView.hidden = true
   adminView.hidden = false
-  logoutBtn.hidden = false
+  logoutBtn.hidden = !sessionStorage.getItem(TOKEN_KEY) // connexion par compte : déconnexion dans l'app
   passwordInput.value = ''
   loginError.textContent = ''
   if (selected === null || (selected && selected !== LICENSES_PAGE && !profiles.some((p) => p.key === selected))) {
@@ -537,5 +537,8 @@ function renderTest(book: Book, links: WebLinks): HTMLElement {
 }
 
 // ---------- Démarrage ----------
-if (sessionStorage.getItem(TOKEN_KEY)) start().catch(() => {})
-else showLogin()
+// Compte administrateur connecté à l'app : accès direct ; sinon mot de passe ADMIN_PASSWORD
+start().catch((err) => {
+  if (sessionStorage.getItem(TOKEN_KEY) && err instanceof HttpError && err.status === 401) return
+  showLogin(err instanceof HttpError && err.status === 403 ? err.message : '')
+})

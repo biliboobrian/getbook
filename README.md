@@ -25,9 +25,19 @@ Sur la page d'un livre, les boutons **Ebook** et **Audiobook** lancent une reche
 
 La **licence déclarée par la source** (Creative Commons, domaine public, licence standard YouTube…) est affichée à côté du bouton ; elle ne conditionne pas le téléchargement. L'administration peut l'exiger (*Téléchargements → Licences*). Les fichiers sont gardés dans le volume `/data/downloads` : 30 jours après la dernière demande, et dans la limite de 10 Go (les plus anciens sont supprimés). YouTube change souvent : reconstruire l'image régulièrement met yt-dlp à jour.
 
+## Comptes et invitations
+
+L'application demande une connexion (identifiant + mot de passe) ; toute l'API est réservée aux comptes connectés (session par cookie HttpOnly, 180 jours, prolongée à l'usage). On ne s'inscrit que sur **invitation** :
+
+- **Premier compte (administrateur)** : tant qu'aucun compte n'existe, le serveur accepte un lien d'inscription `/inscription/<jeton>`. Le jeton est celui de `ADMIN_SETUP_TOKEN`, sinon un jeton aléatoire écrit dans les logs au démarrage (`docker compose logs getbook | grep inscription`). Le compte créé avec est administrateur.
+- **Inviter quelqu'un** : chaque compte a un bouton **Partager l'app** (page *Compte*, et barre latérale). Chaque clic crée un lien unique, valable 30 jours, qui ne sert qu'à une seule inscription ; la page *Compte* liste ses invitations et qui les a utilisées.
+- **Inscription** : le lien ouvre une page de création de compte (identifiant, mot de passe d'au moins 8 caractères et confirmation).
+
+Mots de passe hachés en scrypt ; jetons de session et d'invitation gardés en base sous forme d'empreinte. Après 10 échecs de connexion en 10 minutes, une adresse IP doit patienter.
+
 ## Administration (`/admin/`)
 
-L'administration (protégée par `ADMIN_PASSWORD`) gère les **types de recherche web** : chaque type actif devient un bouton de la page livre. Pour chaque type :
+L'administration (ouverte aux comptes administrateurs, ou avec `ADMIN_PASSWORD`) gère les **types de recherche web** : chaque type actif devient un bouton de la page livre. Pour chaque type :
 
 - **plusieurs requêtes**, une par ligne : mots-clés libres + variables du livre (`{title}`, `{full_title}`, `{author}`, `{authors}`, `{isbn}`, `{publisher}`, `{year}`) ;
 - **exécution** : toutes les requêtes en parallèle (résultats fusionnés, dédoublonnés) ou l'une après l'autre jusqu'à obtenir des résultats ;
@@ -38,7 +48,7 @@ L'administration (protégée par `ADMIN_PASSWORD`) gère les **types de recherch
 
 **Licences** (section *Téléchargements*) : la licence déclarée par la source est reconnue (domaine public, CC0, CC BY, CC BY-SA, CC BY-ND, CC BY-NC, CC BY-NC-SA, CC BY-NC-ND, Licence Art Libre ; toutes reconnues par défaut) et affichée à côté du bouton ⬇ Télécharger, sans condition. Une option **Ne proposer le téléchargement que pour les licences acceptées** (décochée par défaut) permet de restreindre le bouton aux licences cochées. Des **synonymes** servent à reconnaître une licence libre écrite autrement par une source, et d'autres licences libres (GNU FDL, Licence Ouverte…) peuvent être **ajoutées** : un nom et les textes qui les désignent dans la licence déclarée par la source. La page liste aussi les **licences rencontrées** dans les liens vérifiés et le verdict de chacune. Un changement s'applique aussitôt, y compris aux liens déjà vérifiés. Les licences non libres (tous droits réservés, licence standard YouTube) ne sont jamais reconnues comme licences libres.
 
-Les types Ebook et Audiobook sont créés par défaut. Modifier un type invalide son cache. Sans `ADMIN_PASSWORD`, l'administration est désactivée.
+Les types Ebook et Audiobook sont créés par défaut. Modifier un type invalide son cache. Sans `ADMIN_PASSWORD`, seuls les comptes administrateurs y ont accès.
 
 Les moteurs de bibliothèques pirates de SearXNG sont désactivés (`searxng/settings.yml`) et les sites de téléchargement illégal connus sont écartés des résultats.
 
@@ -84,6 +94,7 @@ services:
       GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY}
       CONTACT: ${CONTACT}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      ADMIN_SETUP_TOKEN: ${ADMIN_SETUP_TOKEN}
     volumes:
       - getbook-data:/data
     ports:
@@ -106,7 +117,12 @@ La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derri�
 | GET | `/api/openlibrary/works/{OLxxxW}/description` | synopsis Open Library d'une œuvre |
 | GET | `/api/link-kinds` | types de recherche web actifs (boutons de la page livre) |
 | GET | `/api/books/{id}/links/{type}` | liens web du type (`ebook`, `audiobook`…) via SearXNG |
-| GET/PUT/DELETE | `/api/admin/profiles[/{type}]` | gestion des types (en-tête `Authorization: Bearer <ADMIN_PASSWORD>`) |
+| POST | `/api/auth/login` · `/api/auth/logout` | connexion `{login, password}` (cookie de session) · déconnexion |
+| GET | `/api/auth/me` | compte connecté (401 sans session) |
+| GET | `/api/auth/invites/{jeton}` | lien d'invitation encore valable ? `{valid, admin}` |
+| POST | `/api/auth/register` | `{token, login, password, password_confirm}` : création du compte, puis connexion |
+| POST · GET | `/api/invites` | nouveau lien d'invitation à usage unique · invitations du compte |
+| GET/PUT/DELETE | `/api/admin/profiles[/{type}]` | gestion des types (compte administrateur, ou en-tête `Authorization: Bearer <ADMIN_PASSWORD>`) |
 | POST | `/api/admin/test` | essai d'un type sur un livre : `{book_id, lang, profile}` |
 | GET | `/api/media/check?url=…` | contrôle d'un lien : site pris en charge, licence déclarée (`license`, `license_key` pour l'affichage) |
 | POST | `/api/downloads` | `{url}` : prépare le téléchargement (403 si le réglage des licences le refuse) |
@@ -128,7 +144,8 @@ Si une source tombe, l'autre répond quand même (`errors` dans la réponse).
 | `SEARXNG_SECRET` | aléatoire | Clé secrète du SearXNG intégré ; sans valeur, une clé aléatoire est tirée à chaque démarrage |
 | `SEARXNG_URL` | `http://127.0.0.1:8888` (image Docker) | URL de SearXNG : par défaut celui intégré à l'image ; une autre URL utilise une instance externe (le SearXNG intégré n'est alors pas lancé), vide désactive les boutons Ebook / Audiobook |
 | `CONTACT` | — | E-mail ou URL de contact transmis aux sources (User-Agent). Obligatoire pour activer Wikipédia |
-| `ADMIN_PASSWORD` | — | Mot de passe de l'administration `/admin/` (vide = désactivée). Choisir un mot de passe long, et servir le site en HTTPS |
+| `ADMIN_SETUP_TOKEN` | aléatoire | Jeton du lien d'inscription du premier compte (administrateur) : `/inscription/<jeton>`, valable tant qu'aucun compte n'existe. Sans valeur, un jeton aléatoire est écrit dans les logs au démarrage |
+| `ADMIN_PASSWORD` | — | Mot de passe facultatif de l'administration `/admin/`, en plus des comptes administrateurs. Choisir un mot de passe long, et servir le site en HTTPS |
 | `DOWNLOADS_ENABLED` | `true` | Téléchargement des liens vidéo / audio (yt-dlp) |
 | `DOWNLOADS_MAX_GB` | `10` | Place disque maximale des fichiers téléchargés |
 | `DOWNLOADS_KEEP_DAYS` | `30` | Durée de conservation après la dernière demande |

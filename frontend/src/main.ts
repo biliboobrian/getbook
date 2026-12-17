@@ -5,7 +5,9 @@ import {
   startDownload, type DownloadJob, type MediaCheck,
   ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getLinks, recallBook, recentBooks, rememberBook,
   searchBooks, type Book, type LinkKind, type WebLinks,
+  currentUser, onUnauthorized, type User,
 } from './api'
+import { renderAccount, showLogin, showRegister } from './account'
 import { icon, type IconName } from './icons'
 import {
   addToLibrary, itemArt, libraryItems, listened, onLibraryChange, syncLibrary, type LibraryBook, type LibraryItem,
@@ -19,6 +21,8 @@ const $ = <T extends HTMLElement>(sel: string) => document.querySelector<T>(sel)
 const searchView = $<HTMLElement>('#search-view')
 const bookView = $<HTMLElement>('#book-view')
 const libraryView = $<HTMLElement>('#library-view')
+const accountView = $<HTMLElement>('#account-view')
+const shareBtn = $<HTMLButtonElement>('#share-btn')
 const home = $<HTMLElement>('#home')
 const form = $<HTMLFormElement>('#search-form')
 const input = $<HTMLInputElement>('#q')
@@ -104,8 +108,8 @@ document.addEventListener('click', (e) => {
 })
 window.addEventListener('popstate', route)
 
-function show(view: HTMLElement, nav: 'search' | 'library' | null) {
-  for (const v of [searchView, bookView, libraryView]) v.hidden = v !== view
+function show(view: HTMLElement, nav: 'search' | 'library' | 'account' | null) {
+  for (const v of [searchView, bookView, libraryView, accountView]) v.hidden = v !== view
   for (const a of document.querySelectorAll<HTMLElement>('[data-nav]')) {
     if (a.dataset.nav === nav) a.setAttribute('aria-current', 'page')
     else a.removeAttribute('aria-current')
@@ -113,8 +117,13 @@ function show(view: HTMLElement, nav: 'search' | 'library' | null) {
 }
 
 function route() {
+  if (!signedIn) return
   const match = location.pathname.match(/^\/livre\/([^/]+)\/?$/)
-  if (match) {
+  if (/^\/compte\/?$/.test(location.pathname)) {
+    show(accountView, 'account')
+    window.scrollTo(0, 0)
+    shareInvite = renderAccount(accountView, user)
+  } else if (match) {
     show(bookView, null)
     window.scrollTo(0, 0)
     showBook(decodeURIComponent(match[1]))
@@ -416,12 +425,14 @@ let linksContainer: HTMLElement | null = null
 // Boutons de recherche web (types configurés dans /admin)
 let linkKinds: LinkKind[] = cachedLinkKinds()
 let lastRender: { book: Book; loading: boolean } | null = null
-fetchLinkKinds()
-  .then((kinds) => {
-    linkKinds = kinds
-    if (!bookView.hidden && lastRender) renderBook(lastRender.book, lastRender.loading)
-  })
-  .catch(() => {})
+function loadLinkKinds() {
+  fetchLinkKinds()
+    .then((kinds) => {
+      linkKinds = kinds
+      if (!bookView.hidden && lastRender) renderBook(lastRender.book, lastRender.loading)
+    })
+    .catch(() => {})
+}
 
 // --- Téléchargement (yt-dlp) à côté des liens ---
 // Le bouton est proposé pour tous les liens des sites pris en charge, sans condition de licence :
@@ -803,5 +814,35 @@ async function showBook(key: string) {
   }
 }
 
-route()
-refreshServerLibrary() // « Reprendre l'écoute » de l'accueil inclut les livres du serveur
+// --- Compte : connexion obligatoire, inscription par lien d'invitation ---
+let user: User | null = null
+let signedIn = false
+let shareInvite: (() => Promise<void>) | null = null
+
+onUnauthorized(() => {
+  if (!signedIn) return
+  signedIn = false
+  showLogin('Votre session a expiré : reconnectez-vous.')
+})
+
+shareBtn.addEventListener('click', () => {
+  if (location.pathname !== '/compte') navigate('/compte')
+  shareInvite?.()
+})
+
+async function boot() {
+  const invite = location.pathname.match(/^\/inscription\/([^/]+)\/?$/)
+  if (invite) return showRegister(decodeURIComponent(invite[1]))
+  try {
+    user = await currentUser()
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) return showLogin()
+    // serveur injoignable (hors ligne) : l'app s'ouvre avec ce qui est gardé sur l'appareil
+  }
+  signedIn = true
+  document.body.classList.remove('signed-out')
+  loadLinkKinds()
+  route()
+  refreshServerLibrary() // « Reprendre l'écoute » de l'accueil inclut les livres du serveur
+}
+boot()

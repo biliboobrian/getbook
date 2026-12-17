@@ -117,12 +117,31 @@ def reset_throttles():
     yield
 
 
+def sign_in(c: TestClient, login: str = "lecteur", admin: bool = False) -> dict:
+    """Crée un compte (lien d'invitation administrateur ou ordinaire) et s'y connecte."""
+    accounts = app.state.accounts
+    if admin:
+        token = "jeton-admin-" + login
+        app.state.db.conn.execute("DELETE FROM users")
+        assert c.portal.call(accounts.setup, token)
+    else:
+        from app.auth import User
+        token = c.portal.call(accounts.invite, User(id=0, login="x", is_admin=False)).token
+    r = c.post("/api/auth/register", json={"token": token, "login": login,
+                                           "password": "motdepasse", "password_confirm": "motdepasse"})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
 @pytest.fixture
 def client():
-    def make(**kw):
+    def make(signed_in=True, **kw):
         c = TestClient(app)
         c.__enter__()
         app.state.db.clear()
+        app.state.accounts.clear()
+        if signed_in:
+            sign_in(c)
         app.state.downloads.policy = DEFAULT_POLICY
         app.state.db.conn.execute("DELETE FROM media_probes")
         app.state.db.conn.execute("DELETE FROM downloads")
@@ -692,7 +711,7 @@ def test_admin_requires_password(client, monkeypatch):
     assert c.get("/api/admin/profiles", headers={"Authorization": "Bearer faux"}).status_code == 401
     assert c.get("/api/admin/profiles", headers=ADMIN).status_code == 200
     monkeypatch.setattr(main.settings, "admin_password", None)
-    assert c.get("/api/admin/profiles", headers=ADMIN).status_code == 503
+    assert c.get("/api/admin/profiles", headers=ADMIN).status_code == 403  # compte non administrateur
 
 
 def test_admin_create_custom_kind_used_by_book_page(client, monkeypatch):
@@ -1183,3 +1202,100 @@ def test_youtube_playlist_refused(client, monkeypatch):
     fake_ytdlp(monkeypatch, {"license": "Creative Commons", "playlist": True, "extractor": "YoutubeTab"})
     check = c.get("/api/media/check", params={"url": "https://www.youtube.com/playlist?list=PL1"}).json()
     assert check["allowed"] is False
+
+
+# ---------- comptes et invitations ----------
+
+def _register(c, token, login="alice", password="motdepasse", confirm=None):
+    return c.post("/api/auth/register", json={"token": token, "login": login, "password": password,
+                                              "password_confirm": password if confirm is None else confirm})
+
+
+def test_api_requires_session(client):
+    c = client(signed_in=False)
+    assert c.get("/api/books", params={"q": "camus"}).status_code == 401
+    assert c.get("/api/downloads").status_code == 401
+    assert c.get("/api/auth/me").status_code == 401
+    assert c.get("/api/health").status_code == 200
+    # le front (page de connexion) reste servi
+    assert c.post("/api/invites").status_code == 401
+
+
+def test_first_account_with_admin_setup_token(client):
+    c = client(signed_in=False)
+    assert c.portal.call(app.state.accounts.setup, "jeton-de-depart")
+    assert c.get("/api/auth/invites/jeton-de-depart").json() == {"valid": True, "admin": True}
+    assert c.get("/api/auth/invites/autre-jeton-faux").json()["valid"] is False
+    r = _register(c, "jeton-de-depart", "Admin")
+    assert r.status_code == 200 and r.json()["is_admin"] is True
+    assert c.get("/api/auth/me").json()["login"] == "Admin"
+    assert c.get("/api/books", params={"q": "camus"}).status_code == 200
+    # l'administration est ouverte au compte administrateur, sans ADMIN_PASSWORD
+    assert c.get("/api/admin/profiles").status_code == 200
+    # jeton consommé ; un compte existe : plus de jeton d'administration au redémarrage
+    assert c.get("/api/auth/invites/jeton-de-depart").json()["valid"] is False
+    assert not c.portal.call(app.state.accounts.setup, "nouveau-jeton")
+    assert c.get("/api/auth/invites/nouveau-jeton").json()["valid"] is False
+
+
+def test_invite_link_single_use(client):
+    c = client()
+    a = c.post("/api/invites").json()
+    b = c.post("/api/invites").json()
+    assert a["token"] != b["token"] and a["path"] == f"/inscription/{a['token']}"
+    other = TestClient(app)
+    assert other.get(f"/api/auth/invites/{a['token']}").json() == {"valid": True, "admin": False}
+    r = _register(other, a["token"], "bob")
+    assert r.status_code == 200 and r.json() == {**r.json(), "login": "bob", "is_admin": False}
+    assert other.get("/api/books", params={"q": "camus"}).status_code == 200
+    # lien déjà utilisé
+    third = TestClient(app)
+    assert third.get(f"/api/auth/invites/{a['token']}").json()["valid"] is False
+    assert _register(third, a["token"], "carol").status_code == 410
+    # identifiant déjà pris (sans tenir compte de la casse), le lien reste utilisable
+    assert _register(third, b["token"], "BOB").status_code == 409
+    assert _register(third, b["token"], "carol").status_code == 200
+    # invitations de l'utilisateur, avec qui les a utilisées
+    used = {i["used_by"] for i in c.get("/api/invites").json()}
+    assert used == {"bob", "carol"}
+
+
+def test_register_validation(client):
+    c = client()
+    token = c.post("/api/invites").json()["token"]
+    other = TestClient(app)
+    assert _register(other, token, confirm="different").status_code == 422
+    assert _register(other, token, password="court").status_code == 422
+    assert _register(other, token, login="a b").status_code == 422
+    assert _register(other, token, login="ab").status_code == 422
+    assert _register(other, token).status_code == 200  # lien non consommé par les essais refusés
+
+
+def test_login_logout(client):
+    c = client()  # compte « lecteur » / « motdepasse »
+    other = TestClient(app)
+    assert other.post("/api/auth/login", json={"login": "lecteur", "password": "faux"}).status_code == 401
+    assert other.post("/api/auth/login", json={"login": "inconnu", "password": "x"}).status_code == 401
+    r = other.post("/api/auth/login", json={"login": "LECTEUR", "password": "motdepasse"})
+    assert r.status_code == 200 and r.json()["login"] == "lecteur"
+    assert "httponly" in r.headers["set-cookie"].lower()
+    assert other.get("/api/downloads").status_code == 200
+    assert other.post("/api/auth/logout").status_code == 204
+    assert other.get("/api/downloads").status_code == 401
+    assert c.get("/api/downloads").status_code == 200  # autre session intacte
+
+
+def test_login_throttled(client):
+    client()
+    other = TestClient(app)
+    for _ in range(10):
+        other.post("/api/auth/login", json={"login": "lecteur", "password": "faux"})
+    r = other.post("/api/auth/login", json={"login": "lecteur", "password": "motdepasse"})
+    assert r.status_code == 429
+
+
+def test_password_hashed():
+    from app.auth import check_password, hash_password
+    h = hash_password("motdepasse")
+    assert "motdepasse" not in h and h.startswith("scrypt$")
+    assert check_password("motdepasse", h) and not check_password("autre", h)

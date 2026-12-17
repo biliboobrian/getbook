@@ -7,7 +7,10 @@
     <meta name="theme-color" content="#101217" />
     <title>GetBook</title>
   </head>
-  <body>
+  <body class="signed-out">
+    <!-- Connexion / création de compte : seule chose affichée sans session -->
+    <main id="auth" class="auth" hidden></main>
+
     <div class="app">
       <nav class="sidebar" aria-label="Navigation principale">
         <a href="/" class="brand" data-link>
@@ -17,7 +20,9 @@
         <ul class="nav">
           <li><a href="/" data-link data-nav="search"><span data-icon="search"></span><span>Rechercher</span></a></li>
           <li><a href="/bibliotheque" data-link data-nav="library"><span data-icon="library"></span><span>Bibliothèque</span></a></li>
+          <li><a href="/compte" data-link data-nav="account"><span data-icon="user"></span><span>Compte</span></a></li>
         </ul>
+        <button id="share-btn" class="install share" type="button"><span data-icon="share"></span><span>Partager l'app</span></button>
         <button id="install-btn" class="install" type="button" hidden><span data-icon="install"></span><span>Installer l'app</span></button>
       </nav>
 
@@ -45,12 +50,14 @@
 
         <main id="book-view" hidden></main>
         <main id="library-view" hidden></main>
+        <main id="account-view" class="account" hidden></main>
       </div>
     </div>
 
     <nav class="tabbar" aria-label="Navigation">
       <a href="/" data-link data-nav="search"><span data-icon="search"></span><span>Rechercher</span></a>
       <a href="/bibliotheque" data-link data-nav="library"><span data-icon="library"></span><span>Bibliothèque</span></a>
+      <a href="/compte" data-link data-nav="account"><span data-icon="user"></span><span>Compte</span></a>
     </nav>
 
     <p id="offline" class="offline" hidden>Hors ligne</p>
