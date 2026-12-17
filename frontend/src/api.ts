@@ -238,6 +238,7 @@ export interface Item {
   duration: number | null
   thumbnail: string | null
   status: 'pending' | 'ready'
+  saved: boolean // ajouté à la bibliothèque
   match: 'same' | 'other' | 'unknown' | null // par rapport au livre de la page
   book: Book | null
 }
@@ -258,6 +259,21 @@ export function getItems(id: string, kind: string, lang: string): Promise<BookIt
 
 export function getItem(id: string): Promise<Item> {
   return get(`/api/items/${encodeURIComponent(id)}`)
+}
+
+/** Bibliothèque : items audio (livres audio préparés, liens ajoutés) et texte (ebooks). */
+export interface LibraryEntry {
+  item: Item
+  job: DownloadJob | null // fichier audio préparé sur le serveur
+  added_at: number // secondes
+}
+
+export function getLibrary(): Promise<LibraryEntry[]> {
+  return get('/api/library')
+}
+
+export function setSaved(id: string, saved: boolean): Promise<Item> {
+  return send(saved ? 'PUT' : 'DELETE', `/api/items/${encodeURIComponent(id)}/library`)
 }
 
 /** Adresse de la page détail : /audio/… (livre audio) ou /ebook/… (texte). */

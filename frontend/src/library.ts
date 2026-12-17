@@ -6,6 +6,7 @@ export type LibraryBook = BookRef
 
 export interface LibraryItem {
   id: string // identifiant du téléchargement sur le serveur
+  itemId?: string // item audio (page /audio/…)
   url?: string // lien d'origine (vignette de la source à défaut de jaquette)
   title: string
   uploader: string | null
@@ -93,7 +94,7 @@ export function updateItem(id: string, change: Partial<LibraryItem>, notify = tr
 
 /** Aligne la bibliothèque sur le serveur : ajoute ses fichiers prêts, met à jour titre,
  * livre et taille, retire ce qui n'y est plus ; garde positions et pistes connues. */
-export function syncLibrary(jobs: DownloadJob[]): void {
+export function syncLibrary(jobs: DownloadJob[], itemIds?: Map<string, string>): void {
   const local = new Map(read().map((i) => [i.id, i]))
   const now = Date.now()
   const items = jobs.filter((j) => j.status === 'done').map((job, n): LibraryItem => {
@@ -102,6 +103,7 @@ export function syncLibrary(jobs: DownloadJob[]): void {
     return {
       ...known,
       id: job.id,
+      itemId: itemIds?.get(job.id) ?? known?.itemId,
       url: job.url,
       title: job.title ?? job.filename ?? 'Sans titre',
       uploader: job.uploader,

@@ -383,6 +383,41 @@ async def book_items(
                      items=await localize_items(db, items))
 
 
+class LibraryEntry(BaseModel):
+    item: Item
+    job: DownloadJob | None = None  # fichier audio préparé sur le serveur
+    added_at: float
+
+
+@app.get("/api/library", response_model=list[LibraryEntry])
+async def library(request: Request) -> list[LibraryEntry]:
+    """Bibliothèque : items audio (livres audio préparés, liens ajoutés) et texte (ebooks
+    ajoutés). Un livre disponible en audio et en ebook y figure deux fois."""
+    jobs = [j for j in await _downloader(request).all() if j.status == "done"]
+    entries = await request.app.state.items.library(jobs)
+    items = await localize_items(request.app.state.db, [e[0] for e in entries])
+    return [LibraryEntry(item=item, job=job, added_at=at) for item, (_, job, at) in zip(items, entries)]
+
+
+@app.put("/api/items/{item_id}/library", response_model=Item)
+async def add_to_library(request: Request, item_id: Annotated[str, PathParam(pattern=r"^[0-9a-f]{16}$")]) -> Item:
+    """Ajoute l'item à la bibliothèque."""
+    return await _save_item(request, item_id, True)
+
+
+@app.delete("/api/items/{item_id}/library", response_model=Item)
+async def remove_from_library(request: Request, item_id: Annotated[str, PathParam(pattern=r"^[0-9a-f]{16}$")]) -> Item:
+    """Retire l'item de la bibliothèque (un fichier audio préparé reste sur le serveur)."""
+    return await _save_item(request, item_id, False)
+
+
+async def _save_item(request: Request, item_id: str, saved: bool) -> Item:
+    item = await request.app.state.items.save(item_id, saved)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Item inconnu")
+    return (await localize_items(request.app.state.db, [item]))[0]
+
+
 @app.get("/api/items/{item_id}", response_model=Item)
 async def get_item(request: Request, item_id: Annotated[str, PathParam(pattern=r"^[0-9a-f]{16}$")]) -> Item:
     """Item (livre audio ou ebook trouvé sur le web) et le livre qu'il contient."""

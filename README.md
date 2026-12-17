@@ -21,6 +21,8 @@ Sur la page d'un livre, les boutons **Ebook** et **Audiobook** lancent une reche
 
 Chaque résultat devient un **item** enregistré en base : *audio* (livre audio) ou *texte* (ebook) selon le type de recherche. Le serveur l'identifie : le titre web est nettoyé (« Livre audio », « YouTube », « Partie 1 »…), comparé au livre de la page, et sinon cherché dans les catalogues (titre + auteur). Les cartes sont rangées en trois sections : **ce livre**, **autres livres trouvés** (même auteur, même série… avec leur vraie jaquette) et **non identifiés**. L'identification se fait en tâche de fond : les cartes se complètent en quelques secondes.
 
+La **bibliothèque** ne contient que des items : les livres audio préparés sur le serveur (d'office) et les items ajoutés avec « Ajouter à la bibliothèque » (ebooks, livres audio d'autres sites). Un livre disponible en audio et en ebook y figure donc deux fois, chaque ligne ouvrant sa page de détail ; des filtres Tout / Audio / Ebooks trient la liste.
+
 Une carte ouvre la page de l'item : `/audio/…` pour un livre audio (préparation et écoute du fichier, lien vers le site) ou `/ebook/…` pour un ebook (lien vers la librairie), avec le synopsis et les détails du livre identifié.
 
 ## Téléchargement des liens vidéo / audio (yt-dlp)
@@ -132,6 +134,8 @@ La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derri�
 | GET | `/api/books/{id}/links/{type}` | liens web du type (`ebook`, `audiobook`…) via SearXNG |
 | GET | `/api/books/{id}/items/{type}` | mêmes résultats en items identifiés (`match` : `same`, `other`, `unknown`) ; redemander tant que `pending` > 0 |
 | GET | `/api/items/{id}` | un item (audio ou texte) et le livre qu'il contient |
+| GET | `/api/library` | bibliothèque : items audio (fichiers préparés, liens ajoutés) et texte (ebooks ajoutés) |
+| PUT / DELETE | `/api/items/{id}/library` | ajoute l'item à la bibliothèque / l'en retire |
 | POST | `/api/auth/login` · `/api/auth/logout` | connexion `{login, password}` (cookie de session) · déconnexion |
 | GET | `/api/auth/me` | compte connecté (401 sans session) |
 | GET | `/api/auth/invites/{jeton}` | lien d'invitation encore valable ? `{valid, admin}` |

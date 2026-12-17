@@ -1555,3 +1555,34 @@ def test_ebook_items_are_text(client, monkeypatch):
     assert body["item_kind"] == "text"
     fnac = next(i for i in body["items"] if i["domain"] == "fnac.com")
     assert fnac["kind"] == "text" and fnac["match"] == "same" and fnac["name"] == "L'Étranger – Albert Camus"
+
+
+def test_library_has_audio_and_text_items(client, monkeypatch):
+    """Bibliothèque : un livre en audio (fichier préparé) et en ebook (ajouté) y est deux fois."""
+    calls = []
+    c = searx_client(client, monkeypatch, queries=calls)
+    fake_ytdlp(monkeypatch, {"title": "Albert Camus - L'Étranger | Livre audio"})
+    c.get("/api/books/9782070360024")  # fiche en base
+    ebook = next(i for i in wait_items(c, "/api/books/9782070360024/items/ebook")["items"] if i["domain"] == "fnac.com")
+    assert ebook["saved"] is False
+    assert c.get("/api/library").json() == []
+    # livre audio préparé : dans la bibliothèque d'office, en item audio rattaché au livre
+    url = "https://www.youtube.com/watch?v=etranger"
+    book = {"key": "9782070360024", "title": "L'Étranger", "authors": ["Albert Camus"]}
+    job = c.post("/api/downloads", json={"url": url, "book": book}).json()
+    assert wait_done(c, job["id"])["status"] == "done"
+    lib = c.get("/api/library").json()
+    assert [(e["item"]["kind"], e["job"]["id"]) for e in lib] == [("audio", job["id"])]
+    audio = lib[0]["item"]
+    assert audio["book"]["title"] == "L'Étranger" and audio["name"] == "Albert Camus – L'Étranger"
+    assert c.get(f"/api/items/{audio['id']}").json()["url"] == url
+    # ebook ajouté à la main
+    r = c.put(f"/api/items/{ebook['id']}/library")
+    assert r.status_code == 200 and r.json()["saved"] is True
+    lib = c.get("/api/library").json()
+    assert [e["item"]["kind"] for e in lib] == ["audio", "text"]
+    assert lib[1]["job"] is None and lib[1]["item"]["book"]["title"] == "L'Étranger"
+    assert c.get(f"/api/items/{ebook['id']}").json()["saved"] is True
+    assert c.delete(f"/api/items/{ebook['id']}/library").json()["saved"] is False
+    assert [e["item"]["kind"] for e in c.get("/api/library").json()] == ["audio"]
+    assert c.put("/api/items/0000000000000000/library").status_code == 404

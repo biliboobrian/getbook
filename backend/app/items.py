@@ -18,10 +18,11 @@ from typing import Literal
 from pydantic import BaseModel
 
 from .db import Database
+from .downloads import BookRef, DownloadJob
 
 from .fuzzy import fold, main_title, significant, stem, words
 from .models import Book
-from .sources.searxng import WebLink
+from .sources.searxng import WebLink, _host
 
 log = logging.getLogger("getbook")
 
@@ -37,7 +38,8 @@ CREATE TABLE IF NOT EXISTS items (
     status      TEXT NOT NULL DEFAULT 'pending',  -- pending | ready (identification faite)
     found_for   TEXT,                  -- livre de la page où le résultat a été trouvé la 1re fois
     created_at  REAL NOT NULL,
-    identified_at REAL
+    identified_at REAL,
+    saved_at    REAL                   -- ajouté à la bibliothèque (NULL : non)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS items_book ON items(book_id);
 """
@@ -67,6 +69,7 @@ class Item(BaseModel):
     duration: int | None = None  # minutes
     thumbnail: str | None = None
     status: Literal["pending", "ready"]
+    saved: bool = False  # ajouté à la bibliothèque (un livre audio préparé y est d'office)
     # par rapport au livre de la page : same = ce livre, other = un autre livre, unknown = non identifié
     match: Literal["same", "other", "unknown"] | None = None
     book: Book | None = None
@@ -235,6 +238,9 @@ class ItemStore:
         self.tasks: dict[str, asyncio.Task] = {}
         self.slot = asyncio.Semaphore(2)  # catalogues interrogés pour 2 items à la fois
         db.conn.executescript(SCHEMA)
+        columns = {r[1] for r in db.conn.execute("PRAGMA table_info(items)")}
+        if "saved_at" not in columns:  # base d'une version précédente
+            db.conn.execute("ALTER TABLE items ADD COLUMN saved_at REAL")
 
     # --- base ---
     def _rows(self, ids: list[str]) -> dict[str, dict]:
@@ -310,7 +316,8 @@ class ItemStore:
         return Item(id=row["id"], kind=row["kind"], url=row["url"], profile=info.profile, title=info.title,
                     name=clean_name(info.title, info.domain), domain=info.domain, content=info.content,
                     duration=info.duration, thumbnail=info.thumbnail,
-                    status="pending" if pending else "ready", match=match, book=book)
+                    status="pending" if pending else "ready", match=match, book=book,
+                    saved=row.get("saved_at") is not None)
 
     async def for_links(self, kind: ItemKind, profile: str, links: list[WebLink], page: Book,
                         lang: str | None) -> list[Item]:
@@ -336,6 +343,64 @@ class ItemStore:
             return None
         books = await self.db.run(self._books, {row["book_id"]} if row["book_id"] else set())
         return self._item(row, books, None)
+
+    # --- bibliothèque ---
+    def _save(self, iid: str, saved: bool) -> bool:
+        cur = self.db.conn.execute("UPDATE items SET saved_at = ? WHERE id = ?",
+                                   (time.time() if saved else None, iid))
+        return cur.rowcount > 0
+
+    async def save(self, iid: str, saved: bool) -> Item | None:
+        """Ajoute l'item à la bibliothèque (ou l'en retire)."""
+        if not await self.db.run(self._save, iid, saved):
+            return None
+        return await self.get(iid)
+
+    def _ensure_audio(self, jobs: list[DownloadJob]) -> list[dict]:
+        """Item audio de chaque livre audio préparé (fichiers préparés avant les items
+        compris) ; livre du téléchargement repris s'il est connu."""
+        def resolve(ref: BookRef | None) -> str | None:
+            found = self.db.get_book(ref.key) if ref else None
+            return found[0].id if found else None
+
+        def work() -> list[dict]:
+            c = self.db.conn
+            now = time.time()
+            for job in jobs:
+                iid = item_id("audio", job.url)
+                if c.execute("SELECT 1 FROM items WHERE id = ?", (iid,)).fetchone():
+                    if job.book and (bid := resolve(job.book)):
+                        c.execute("UPDATE items SET book_id = ?, status = 'ready', identified_at = ?"
+                                  " WHERE id = ? AND book_id IS NULL", (bid, now, iid))
+                    continue
+                bid = resolve(job.book)
+                info = WebInfo(profile="", title=job.title or job.url, domain=_host(job.url))
+                c.execute("INSERT INTO items (id, kind, url, data, book_id, status, created_at, identified_at)"
+                          " VALUES (?, 'audio', ?, ?, ?, ?, ?, ?)",
+                          (iid, job.url, info.model_dump_json(), bid, "ready" if bid else "pending",
+                           now, now if bid else None))
+            rows = self._rows([item_id("audio", j.url) for j in jobs])
+            return [rows[item_id("audio", j.url)] for j in jobs]
+        return self.db._tx(work)
+
+    def _saved_rows(self) -> list[dict]:
+        return [dict(r) for r in self.db.conn.execute(
+            "SELECT * FROM items WHERE saved_at IS NOT NULL ORDER BY saved_at DESC").fetchall()]
+
+    async def library(self, jobs: list[DownloadJob]) -> list[tuple[Item, DownloadJob | None, float]]:
+        """Bibliothèque : livres audio préparés sur le serveur, puis items ajoutés à la main
+        (ebooks, livres audio d'autres sites) ; un livre en audio et en ebook y est deux fois."""
+        audio = await self.db.run(self._ensure_audio, jobs)
+        saved = await self.db.run(self._saved_rows)
+        for row in audio:
+            if row["status"] == "pending" and row["id"] not in self.tasks:
+                self._schedule(row, None)
+        rows = audio + [r for r in saved if r["id"] not in {a["id"] for a in audio}]
+        books = await self.db.run(self._books, {r["book_id"] for r in rows if r["book_id"]})
+        out: list[tuple[Item, DownloadJob | None, float]] = [
+            (self._item(r, books, None), job, r["created_at"]) for r, job in zip(audio, jobs)]
+        out += [(self._item(r, books, None), None, r["saved_at"]) for r in rows[len(audio):]]
+        return out
 
     def clear(self) -> None:
         self.db.conn.execute("DELETE FROM items")

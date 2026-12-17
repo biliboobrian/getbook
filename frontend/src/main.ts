@@ -5,7 +5,7 @@ import {
   startDownload, type DownloadJob, type MediaCheck,
   ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getItem, getItems, itemPath, recallBook, recentBooks,
   rememberBook, searchBooks, type Book, type BookItems, type Item, type LinkKind,
-  currentUser, deleteAudio, onUnauthorized, type User,
+  currentUser, deleteAudio, getLibrary, onUnauthorized, setSaved, type LibraryEntry, type User,
 } from './api'
 import { renderAccount, showLogin, showRegister } from './account'
 import { icon, type IconName } from './icons'
@@ -281,19 +281,42 @@ function progressBar(part: number): HTMLElement {
   return bar
 }
 
-// --- Bibliothèque (livres audio du serveur) ---
+// --- Bibliothèque : items audio (livres audio préparés sur le serveur, liens ajoutés) et
+// texte (ebooks ajoutés) ; un livre en audio et en ebook y est deux fois ---
 let preparing: DownloadJob[] = [] // en préparation sur le serveur
 let libraryTimer = 0
 let libraryError = false
+let libraryFilter: 'all' | 'audio' | 'text' = 'all'
+
+// Items ajoutés à la main (ebooks, liens audio) : gardés sur l'appareil pour l'affichage hors ligne
+const SAVED_STORE = 'getbook:saved-items'
+let savedEntries: LibraryEntry[] = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(SAVED_STORE) ?? '[]')
+    return Array.isArray(v) ? v : []
+  } catch {
+    return []
+  }
+})()
+function setSavedEntries(entries: LibraryEntry[]) {
+  savedEntries = entries
+  try {
+    localStorage.setItem(SAVED_STORE, JSON.stringify(entries))
+  } catch {
+    /* sans conséquence */
+  }
+}
 
 async function refreshServerLibrary() {
   clearTimeout(libraryTimer)
   try {
-    const jobs = await listDownloads()
+    const [jobs, entries] = await Promise.all([listDownloads(), getLibrary().catch(() => null)])
     libraryError = false
     preparing = jobs.filter((j) => j.status === 'queued' || j.status === 'running')
     adoptServerJobs(jobs)
-    syncLibrary(jobs) // redessine la bibliothèque et l'accueil
+    if (entries) setSavedEntries(entries.filter((e) => !e.job))
+    const itemIds = new Map((entries ?? []).filter((e) => e.job).map((e) => [e.job!.id, e.item.id]))
+    syncLibrary(jobs, itemIds) // redessine la bibliothèque et l'accueil
   } catch {
     libraryError = true
     if (!libraryView.hidden) renderLibrary()
@@ -319,27 +342,100 @@ function preparingRow(job: DownloadJob): HTMLElement {
 }
 
 function renderLibrary() {
-  const items = libraryItems()
+  const audioFiles = libraryItems()
+  const savedAudio = savedEntries.filter((e) => e.item.kind === 'audio')
+  const savedText = savedEntries.filter((e) => e.item.kind === 'text')
+  const nAudio = audioFiles.length + savedAudio.length
+  const nText = savedText.length
   const head = el('header', { className: 'page-head' },
     el('h1', {}, 'Bibliothèque'),
     el('p', { className: 'status' }, libraryError
       ? 'Serveur injoignable : liste enregistrée sur cet appareil.'
-      : items.length ? `${items.length} livre(s) audio sur le serveur` : ''))
+      : [nAudio ? `${nAudio} livre(s) audio` : '', nText ? `${nText} ebook(s)` : ''].filter(Boolean).join(' · ')))
   const prep = preparing.length
     ? el('section', { className: 'shelf' }, el('h2', {}, 'En préparation'),
       el('ol', { className: 'tracklist library' }, ...preparing.map(preparingRow)))
     : null
   const top = [head, prep].filter((n): n is HTMLElement => !!n)
-  if (!items.length) {
+  if (!nAudio && !nText) {
     const go = el('a', { href: '/', className: 'button primary' }, 'Chercher un livre')
     go.setAttribute('data-link', '')
     return libraryView.replaceChildren(...top, el('div', { className: 'empty' },
-      icon('headphones', 'icon empty-icon'),
-      el('h2', {}, 'Rien à écouter pour l\'instant'),
-      el('p', {}, 'Sur la page d\'un livre, lancez une recherche « livre audio » puis préparez le fichier audio : il apparaîtra ici, sur tous vos appareils.'),
+      icon('library', 'icon empty-icon'),
+      el('h2', {}, 'Votre bibliothèque est vide'),
+      el('p', {}, 'Sur la page d\'un livre, cherchez sa version audio ou ebook. Les livres audio préparés et les ebooks ajoutés apparaissent ici, sur tous vos appareils.'),
       go))
   }
-  libraryView.replaceChildren(...top, el('ol', { className: 'tracklist library' }, ...items.map(libraryRow)))
+  const filters = el('div', { className: 'pills lib-filters', role: 'group', ariaLabel: 'Filtrer' },
+    ...([['all', 'Tout'], ['audio', `Audio · ${nAudio}`], ['text', `Ebooks · ${nText}`]] as const).map(([key, label]) => {
+      const b = el('button', { type: 'button', className: 'pill' + (libraryFilter === key ? ' accent' : '') }, label)
+      b.setAttribute('aria-pressed', String(libraryFilter === key))
+      b.addEventListener('click', () => {
+        libraryFilter = key
+        renderLibrary()
+      })
+      return b
+    }))
+  // du plus récemment écouté / ajouté au plus ancien
+  const rows: { at: number; make: (n: number) => HTMLElement }[] = []
+  if (libraryFilter !== 'text') {
+    for (const i of audioFiles) rows.push({ at: i.position?.at ?? i.addedAt, make: (n) => libraryRow(i, n) })
+    for (const e of savedAudio) rows.push({ at: e.added_at * 1000, make: (n) => savedRow(e, n) })
+  }
+  if (libraryFilter !== 'audio') for (const e of savedText) rows.push({ at: e.added_at * 1000, make: (n) => savedRow(e, n) })
+  rows.sort((a, b) => b.at - a.at)
+  libraryView.replaceChildren(...top, filters, rows.length
+    ? el('ol', { className: 'tracklist library' }, ...rows.map((r, n) => r.make(n)))
+    : el('p', { className: 'status' }, libraryFilter === 'audio' ? 'Aucun livre audio.' : 'Aucun ebook.'))
+}
+
+function kindTag(kind: 'audio' | 'text'): HTMLElement {
+  return el('span', { className: `kind-tag ${kind}` }, kind === 'audio' ? 'Audio' : 'Ebook')
+}
+
+/** Item ajouté à la main (ebook, livre audio d'un autre site) : ouvre sa page. */
+function savedRow(entry: LibraryEntry, n: number): HTMLElement {
+  const { item } = entry
+  const target = itemPath(item)
+  const title = item.book?.title ?? item.name
+  const open = el('a', { className: 'icon-btn', href: item.url, target: '_blank', rel: 'noopener noreferrer',
+    title: `Ouvrir sur ${item.domain}` }, icon('external'))
+  open.setAttribute('aria-label', open.title)
+  const remove = iconButton(icon('trash'), 'Retirer de la bibliothèque')
+  remove.addEventListener('click', async () => {
+    remove.disabled = true
+    try {
+      await setSaved(item.id, false)
+    } catch (err) {
+      remove.disabled = false
+      return toast(err instanceof Error ? err.message : 'Impossible de retirer cet item')
+    }
+    setSavedEntries(savedEntries.filter((e) => e.item.id !== item.id))
+    knownItems.delete(item.id)
+    toast(`« ${title} » retiré de la bibliothèque`)
+    renderLibrary()
+  })
+  const titleLink = el('a', { href: target, className: 'plain' }, el('strong', {}, title))
+  titleLink.setAttribute('data-link', '')
+  const li = el('li', { className: 'track clickable', title: item.kind === 'audio' ? 'Voir le livre audio' : 'Voir l\'ebook' },
+    el('span', { className: 'track-n' }, String(n + 1)),
+    artwork(itemArtSrc(item), title, 'track-art'),
+    el('div', { className: 'track-main' },
+      el('div', { className: 'track-head' }, titleLink, kindTag(item.kind)),
+      el('small', {}, [item.book?.authors.join(', '), item.domain].filter(Boolean).join(' · ')),
+      item.book && item.name !== item.book.title ? el('small', { className: 'muted' }, item.name) : null),
+    el('span', { className: 'track-dur' }, item.duration ? formatDuration(item.duration) : ''),
+    el('div', { className: 'track-actions' }, open, remove))
+  li.addEventListener('click', (e) => {
+    const hit = (e.target as HTMLElement).closest('button, a')
+    if (hit && hit !== titleLink) return
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    knownItems.set(item.id, item)
+    navigate(target, { fromLibrary: true })
+  })
+  return li
 }
 
 function libraryRow(item: LibraryItem, n: number): HTMLElement {
@@ -378,18 +474,19 @@ function libraryRow(item: LibraryItem, n: number): HTMLElement {
   const pos = item.position && !item.finished && (item.position.time > 0 || item.position.track > 0)
     ? (item.tracks && item.tracks.length > 1 ? `chapitre ${item.position.track + 1} · ` : '') + clock(item.position.time)
     : null
-  // la ligne ouvre la page du livre (sinon une recherche de son titre) ; les boutons gardent leur rôle
-  const target = item.book
-    ? `/livre/${encodeURIComponent(item.book.key)}`
-    : `/?${new URLSearchParams({ q: searchTitle(item.title), lang: state.lang || 'fr' })}`
+  // la ligne ouvre la page du livre audio (à défaut celle du livre, ou une recherche de son
+  // titre) ; les boutons gardent leur rôle
+  const target = item.itemId ? `/audio/${item.itemId}`
+    : item.book ? `/livre/${encodeURIComponent(item.book.key)}`
+      : `/?${new URLSearchParams({ q: searchTitle(item.title), lang: state.lang || 'fr' })}`
   const titleLink = el('a', { href: target, className: 'plain' }, el('strong', {}, item.book?.title ?? item.title))
   titleLink.setAttribute('data-link', '')
   const li = el('li', { className: 'track clickable' + (current ? ' current' : ''),
-    title: item.book ? 'Voir le livre' : 'Chercher ce livre' },
+    title: item.itemId ? 'Voir le livre audio' : item.book ? 'Voir le livre' : 'Chercher ce livre' },
     el('span', { className: 'track-n' }, current ? icon(playing ? 'volume' : 'pause', 'icon eq') : String(n + 1)),
     artwork(itemArt(item), item.book?.title ?? item.title, 'track-art'),
     el('div', { className: 'track-main' },
-      titleLink,
+      el('div', { className: 'track-head' }, titleLink, kindTag('audio')),
       el('small', {}, [item.book?.authors.join(', '), item.book ? item.title : item.uploader].filter(Boolean).join(' · ')),
       el('div', { className: 'track-progress' }, progressBar(part),
         el('small', {}, item.finished ? 'terminé' : pos ? `reprise à ${pos}` : 'pas encore écouté'))),
@@ -693,11 +790,15 @@ async function pollDownload(url: string, check: MediaCheck | undefined, job: Dow
 }
 
 // --- Cartes des items (résultats web identifiés) ---
-function webItemArt(item: Item, big = false): HTMLElement {
+function itemArtSrc(item: Item, big = false): string | null {
   const thumb = item.thumbnail ?? sourceThumbnail(item.url)
   const bookArt = item.book ? (big ? item.book.cover_url ?? item.book.thumbnail_url : item.book.thumbnail_url ?? item.book.cover_url) : null
   // livre audio : la vignette de la vidéo distingue les parties ; ebook : la jaquette du livre
-  const src = item.kind === 'audio' ? thumb ?? bookArt : bookArt ?? thumb
+  return (item.kind === 'audio' ? thumb ?? bookArt : bookArt ?? thumb) ?? null
+}
+
+function webItemArt(item: Item, big = false): HTMLElement {
+  const src = itemArtSrc(item, big)
   const art = artwork(src ?? null, item.book?.title ?? item.name, `cover${item.kind === 'audio' ? ' square' : ''}${big ? ' big' : ''}`, big)
   art.setAttribute('alt', big ? `Visuel de ${item.book?.title ?? item.name}` : '')
   return art
@@ -925,9 +1026,10 @@ let currentItem = ''
 function renderItem(item: Item, book: Book | null, loading: boolean) {
   const audio = item.kind === 'audio'
   document.title = `${book?.title ?? item.name} — ${audio ? 'Livre audio' : 'Ebook'} — GetBook`
-  const from = history.state as { fromBook?: boolean } | null
-  const back = iconButton(icon('backArrow'), from?.fromBook ? 'Retour au livre' : 'Nouvelle recherche', 'icon-btn back')
-  back.addEventListener('click', () => (from?.fromBook ? history.back() : navigate('/')))
+  const from = history.state as { fromBook?: boolean; fromLibrary?: boolean } | null
+  const back = iconButton(icon('backArrow'),
+    from?.fromBook ? 'Retour au livre' : from?.fromLibrary ? 'Retour à la bibliothèque' : 'Nouvelle recherche', 'icon-btn back')
+  back.addEventListener('click', () => (from?.fromBook || from?.fromLibrary ? history.back() : navigate('/')))
 
   const title = book?.title ?? item.name
   const subtitle = book && item.name !== book.title ? item.name : null
@@ -961,10 +1063,32 @@ function renderItem(item: Item, book: Book | null, loading: boolean) {
     toast('Lien copié')
   })
 
+  // bibliothèque : un livre audio préparé y est d'office ; sinon ajout à la main
+  const prepared = audio && serverJobs.get(item.url)?.status === 'done'
+  const saveBtn = prepared ? null : el('button', { type: 'button', className: 'pill' + (item.saved ? ' saved' : '') },
+    icon('library'), item.saved ? 'Dans la bibliothèque' : 'Ajouter à la bibliothèque')
+  if (saveBtn) saveBtn.title = item.saved ? 'Retirer de la bibliothèque' : ''
+  saveBtn?.addEventListener('click', async () => {
+    saveBtn.disabled = true
+    try {
+      const updated = await setSaved(item.id, !item.saved)
+      const next = { ...item, saved: updated.saved }
+      knownItems.set(item.id, next)
+      setSavedEntries(updated.saved
+        ? [{ item: updated, job: null, added_at: Date.now() / 1000 }, ...savedEntries.filter((e) => e.item.id !== item.id)]
+        : savedEntries.filter((e) => e.item.id !== item.id))
+      toast(updated.saved ? 'Ajouté à la bibliothèque' : 'Retiré de la bibliothèque')
+      if (currentItem === item.id) renderItem(next, book, false)
+    } catch (err) {
+      saveBtn.disabled = false
+      toast(err instanceof Error ? err.message : 'Action impossible')
+    }
+  })
+
   itemView.replaceChildren(...([
     hero,
     el('div', { className: 'actions-bar' },
-      el('div', { className: 'pills' }, slot, open, bookLink),
+      el('div', { className: 'pills' }, slot, open, saveBtn, bookLink),
       el('div', { className: 'tools' }, copyBtn)),
     el('section', { className: 'item-source' },
       el('h2', {}, 'Source'),
