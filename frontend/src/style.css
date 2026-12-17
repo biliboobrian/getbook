@@ -254,6 +254,12 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .item-source .track-desc { color: var(--muted); max-width: 72ch; }
 .pills > .dl { display: flex; align-items: center; gap: 0.5rem; }
 .pill.saved { box-shadow: inset 0 0 0 2px var(--accent); }
+.tabs { display: flex; gap: 0.25rem; margin: 0.75rem 0 1.5rem; border-bottom: 1px solid var(--line); overflow-x: auto; }
+.tabs .tab { display: inline-flex; align-items: center; gap: 0.45rem; padding: 0.6rem 0.9rem; margin-bottom: -1px; color: var(--muted); font-weight: 600; text-decoration: none; border-bottom: 2px solid transparent; white-space: nowrap; }
+.tabs .tab:hover { color: var(--fg); }
+.tabs .tab.active { color: var(--fg); border-bottom-color: var(--accent); }
+.tabs .count { font-size: 0.75rem; font-weight: 700; color: var(--muted); background: var(--surface-2); border-radius: 999px; padding: 0.05rem 0.45rem; }
+.tabs .tab.active .count { background: var(--accent); color: var(--accent-fg); }
 .lib-group { margin: 0 0 2rem; }
 .lib-group > h2 { display: flex; align-items: center; gap: 0.5rem; margin: 0 0 0.25rem; font-size: 1.3rem; }
 .lib-group > h2 .count { font-size: 0.75rem; font-weight: 700; color: var(--muted); background: var(--surface-2); border-radius: 999px; padding: 0.1rem 0.5rem; }

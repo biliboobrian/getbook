@@ -134,7 +134,7 @@ function route() {
     show(itemView, null)
     window.scrollTo(0, 0)
     showItem(itemMatch[1])
-  } else if (/^\/bibliotheque\/?$/.test(location.pathname)) {
+  } else if (/^\/bibliotheque(?:\/file)?\/?$/.test(location.pathname)) {
     show(libraryView, 'library')
     document.title = 'Bibliothèque — GetBook'
     window.scrollTo(0, 0)
@@ -391,7 +391,48 @@ function preparingRow(job: DownloadJob): HTMLElement {
     el('div', { className: 'track-actions' }, el('small', { className: 'muted' }, step)))
 }
 
+/** Onglets de la bibliothèque : livres présents / file d'attente du serveur. */
+function libraryTabs(queue: boolean, nBooks: number): HTMLElement {
+  const tab = (href: string, label: string, count: number, active: boolean) => {
+    const a = el('a', { href, className: 'tab' + (active ? ' active' : '') }, label,
+      count ? el('span', { className: 'count' }, String(count)) : null)
+    a.setAttribute('data-link', '')
+    a.setAttribute('role', 'tab')
+    a.setAttribute('aria-selected', String(active))
+    return a
+  }
+  const bar = el('nav', { className: 'tabs' },
+    tab('/bibliotheque', 'Mes livres', nBooks, !queue),
+    tab('/bibliotheque/file', 'File d\'attente', preparing.length, queue))
+  bar.setAttribute('role', 'tablist')
+  return bar
+}
+
+function renderQueue(top: HTMLElement[]) {
+  const downloading = preparing.filter((j) => j.status === 'running' && j.phase !== 'convert')
+  const converting = preparing.filter((j) => j.status === 'running' && j.phase === 'convert')
+  // en attente : dans l'ordre de passage (le serveur liste du plus récent au plus ancien)
+  const waiting = preparing.filter((j) => j.status === 'queued').reverse()
+  const group = (title: string, iconName: IconName, jobs: DownloadJob[]) => jobs.length
+    ? el('section', { className: 'lib-group' },
+      el('h2', {}, icon(iconName), title, el('span', { className: 'count' }, String(jobs.length))),
+      el('ol', { className: 'tracklist library' }, ...jobs.map(preparingRow)))
+    : null
+  const groups = [
+    group('Téléchargement', 'download', downloading),
+    group('Conversion', 'wave', converting),
+    group('En attente', 'clock', waiting),
+  ].filter((n): n is HTMLElement => !!n)
+  libraryView.replaceChildren(...top, ...(groups.length ? groups : [el('div', { className: 'empty' },
+    icon('library', 'icon empty-icon'),
+    el('h2', {}, 'Aucun téléchargement en cours'),
+    el('p', {}, libraryError
+      ? 'Serveur injoignable : la file d\'attente n\'est pas disponible.'
+      : 'Les livres audio demandés apparaissent ici pendant leur téléchargement et leur conversion, puis rejoignent « Mes livres ».'))]))
+}
+
 function renderLibrary() {
+  const queue = /^\/bibliotheque\/file\/?$/.test(location.pathname)
   const audioFiles = libraryItems()
   const savedAudio = savedEntries.filter((e) => e.item.kind === 'audio')
   const savedText = savedEntries.filter((e) => e.item.kind === 'text')
@@ -402,11 +443,8 @@ function renderLibrary() {
     el('p', { className: 'status' }, libraryError
       ? 'Serveur injoignable : liste enregistrée sur cet appareil.'
       : [nAudio ? `${nAudio} livre(s) audio` : '', nText ? `${nText} ebook(s)` : ''].filter(Boolean).join(' · ')))
-  const prep = preparing.length
-    ? el('section', { className: 'shelf' }, el('h2', {}, 'En préparation'),
-      el('ol', { className: 'tracklist library' }, ...preparing.map(preparingRow)))
-    : null
-  const top = [head, prep].filter((n): n is HTMLElement => !!n)
+  const top = [head, libraryTabs(queue, nAudio + nText)]
+  if (queue) return renderQueue(top)
   if (!nAudio && !nText) {
     const go = el('a', { href: '/', className: 'button primary' }, 'Chercher un livre')
     go.setAttribute('data-link', '')
