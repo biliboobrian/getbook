@@ -17,7 +17,7 @@ Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur,
 
 ## Ebook et livre audio (SearXNG)
 
-Sur la page d'un livre, les boutons **Ebook** et **Audiobook** lancent une recherche web via une instance **SearXNG** privée (service `searxng` du `docker-compose.yml`, non exposé) : titre + auteur + « ebook epub » ou « livre audio ». Les liens trouvés (librairies, plateformes de livres audio, bibliothèques…) s'affichent sous la fiche et sont mis en cache 3 jours.
+Sur la page d'un livre, les boutons **Ebook** et **Audiobook** lancent une recherche web via une instance **SearXNG** privée, intégrée à l'image Docker (lancée dans le conteneur sur `127.0.0.1:8888`, non exposée) : titre + auteur + « ebook epub » ou « livre audio ». Les liens trouvés (librairies, plateformes de livres audio, bibliothèques…) s'affichent sous la fiche et sont mis en cache 3 jours.
 
 ## Téléchargement des liens vidéo / audio (yt-dlp)
 
@@ -67,7 +67,7 @@ getbook/
 ## Lancer avec Docker
 
 ```bash
-cp .env.example .env      # renseigner SEARXNG_SECRET, et GOOGLE_BOOKS_API_KEY (recommandé)
+cp .env.example .env      # renseigner GOOGLE_BOOKS_API_KEY (recommandé)
 docker compose up -d --build
 ```
 
@@ -78,31 +78,22 @@ docker compose up -d --build
 ```yaml
 services:
   getbook:
-    image: <user>/getbook:latest
+    image: biliboobrian/getbook:latest
     restart: unless-stopped
-    depends_on: [searxng]
     environment:
       GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY}
       CONTACT: ${CONTACT}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
-      SEARXNG_URL: http://searxng:8080
     volumes:
       - getbook-data:/data
     ports:
       - "8080:8000"
 
-  searxng:                      # interne, non exposé
-    image: docker.io/searxng/searxng:latest
-    restart: unless-stopped
-    environment:
-      SEARXNG_SECRET: ${SEARXNG_SECRET}
-      SEARXNG_BASE_URL: http://searxng:8080/
-    volumes:
-      - ./searxng:/etc/searxng:rw   # copier le dossier searxng/ du dépôt
-
 volumes:
   getbook-data:
 ```
+
+SearXNG est inclus dans l'image : rien d'autre à installer pour les boutons Ebook / Audiobook.
 
 La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derrière ton reverse proxy / domaine.
 
@@ -134,8 +125,8 @@ Si une source tombe, l'autre répond quand même (`errors` dans la réponse).
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `GOOGLE_BOOKS_API_KEY` | — | Clé Google Books. **Fortement recommandée** : sans clé, le quota anonyme est partagé et souvent épuisé (erreurs 429), seule Open Library répond alors |
-| `SEARXNG_SECRET` | — | Clé secrète de l'instance SearXNG (obligatoire avec le `docker-compose.yml`) |
-| `SEARXNG_URL` | — | URL de SearXNG (fixée à `http://searxng:8080` par le compose) ; sans elle, les boutons Ebook / Audiobook sont désactivés |
+| `SEARXNG_SECRET` | aléatoire | Clé secrète du SearXNG intégré ; sans valeur, une clé aléatoire est tirée à chaque démarrage |
+| `SEARXNG_URL` | `http://127.0.0.1:8888` (image Docker) | URL de SearXNG : par défaut celui intégré à l'image ; une autre URL utilise une instance externe (le SearXNG intégré n'est alors pas lancé), vide désactive les boutons Ebook / Audiobook |
 | `CONTACT` | — | E-mail ou URL de contact transmis aux sources (User-Agent). Obligatoire pour activer Wikipédia |
 | `ADMIN_PASSWORD` | — | Mot de passe de l'administration `/admin/` (vide = désactivée). Choisir un mot de passe long, et servir le site en HTTPS |
 | `DOWNLOADS_ENABLED` | `true` | Téléchargement des liens vidéo / audio (yt-dlp) |

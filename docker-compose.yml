@@ -4,29 +4,16 @@ services:
     image: ${GETBOOK_IMAGE:-getbook:local}
     build: .
     restart: unless-stopped
-    depends_on:
-      - searxng
     environment:
       GOOGLE_BOOKS_API_KEY: ${GOOGLE_BOOKS_API_KEY:-}
       CONTACT: ${CONTACT:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      SEARXNG_URL: http://searxng:8080
+      # SearXNG est intégré à l'image (boutons Ebook / Audiobook) ; clé facultative
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-}
     volumes:
       - getbook-data:/data   # cache serveur (SQLite + jaquettes), conservé entre redémarrages
     ports:
       - "${PORT:-8080}:8000"
-
-  # Recherche web des versions ebook / livre audio (boutons de la page livre).
-  # Non exposé : seule l'API getbook l'interroge, via le réseau interne.
-  searxng:
-    image: docker.io/searxng/searxng:latest
-    restart: unless-stopped
-    environment:
-      SEARXNG_SECRET: ${SEARXNG_SECRET:?définir SEARXNG_SECRET dans .env}
-      SEARXNG_BASE_URL: http://searxng:8080/
-      SEARXNG_CONTACT_URL: ${CONTACT:-}   # requis par ses moteurs Wikipédia / Wikidata
-    volumes:
-      - ./searxng:/etc/searxng:rw
 
 volumes:
   getbook-data:
