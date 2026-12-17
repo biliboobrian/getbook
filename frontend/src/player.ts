@@ -119,19 +119,33 @@ export async function playItem(target: LibraryItem, track?: number, time?: numbe
   changed()
 }
 
+/** Lance la lecture ; un refus du navigateur est signalé au lieu d'être ignoré. */
+function tryPlay(): void {
+  audio.play().catch((err: unknown) => {
+    const name = err instanceof DOMException ? err.name : ''
+    if (name === 'AbortError') return // autre piste choisie entre-temps
+    drawPlay()
+    if (name === 'NotAllowedError') toast('Le navigateur a bloqué la lecture : touchez ▶ pour l\'écouter.')
+    else if (name === 'NotSupportedError') toast('Ce fichier audio n\'est pas lisible sur cet appareil.')
+    else toast('Lecture impossible pour le moment.')
+  })
+}
+
 let loads = 0
 function load(n: number, time: number, autoplay: boolean): void {
   if (!item) return
   index = n
   const token = ++loads
-  audio.src = trackUrl(item.id, n)
-  audio.playbackRate = speed()
-  const start = () => {
+  // position de reprise dans l'adresse (#t=) : la lecture peut démarrer tout de suite,
+  // pendant le geste de l'utilisateur (exigé par les navigateurs mobiles, Android compris)
+  audio.src = trackUrl(item.id, n) + (time > 0 ? `#t=${time.toFixed(1)}` : '')
+  audio.defaultPlaybackRate = audio.playbackRate = speed()
+  if (autoplay) tryPlay()
+  audio.addEventListener('loadedmetadata', () => {
     if (token !== loads) return // une autre piste a été choisie entre-temps
-    if (time > 0) audio.currentTime = time
-    if (autoplay) audio.play().catch(() => {})
-  }
-  audio.addEventListener('loadedmetadata', start, { once: true })
+    audio.playbackRate = speed()
+    if (time > 0 && Math.abs(audio.currentTime - time) > 2) audio.currentTime = time
+  }, { once: true })
   drawNow()
   drawQueue()
   mediaSession()
@@ -139,7 +153,7 @@ function load(n: number, time: number, autoplay: boolean): void {
 
 export function toggle(): void {
   if (!item) return
-  if (audio.paused) audio.play().catch(() => {})
+  if (audio.paused) tryPlay()
   else audio.pause()
 }
 
@@ -253,7 +267,7 @@ function mediaSession(): void {
 if ('mediaSession' in navigator) {
   const ms = navigator.mediaSession
   const actions: [MediaSessionAction, MediaSessionActionHandler][] = [
-    ['play', () => audio.play()],
+    ['play', () => tryPlay()],
     ['pause', () => audio.pause()],
     ['seekbackward', (d) => skip(-(d.seekOffset ?? BACK))],
     ['seekforward', (d) => skip(d.seekOffset ?? FORWARD)],
