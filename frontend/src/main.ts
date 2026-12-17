@@ -3,7 +3,7 @@ import { registerSW } from 'virtual:pwa-register'
 import {
   attachBook, checkMedia, downloadFileUrl, sourceThumbnail, downloadStatus, formatDuration, formatSize, isMediaUrl, listDownloads, shortLicense,
   startDownload, type DownloadJob, type MediaCheck,
-  ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getItem, getItems, itemPath, recallBook, recentBooks,
+  ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getItem, getItems, itemPath, recallBook,
   rememberBook, searchBooks, type Book, type BookItems, type Item, type LinkKind,
   currentUser, deleteAudio, getLibrary, onUnauthorized, setSaved, type LibraryEntry, type User,
 } from './api'
@@ -233,16 +233,67 @@ function shelf(title: string, items: HTMLElement[], action?: HTMLElement): HTMLE
     el('ul', { className: 'shelf-row' }, ...items.map((i) => el('li', {}, i))))
 }
 
+/** Page d'un livre audio de la bibliothèque : son item, à défaut le livre ou une recherche. */
+function audioTarget(item: LibraryItem): string {
+  return item.itemId ? `/audio/${item.itemId}`
+    : item.book ? `/livre/${encodeURIComponent(item.book.key)}`
+      : `/?${new URLSearchParams({ q: searchTitle(item.title), lang: state.lang || 'fr' })}`
+}
+
+/** Carte cliquable : ouvre `target`, sauf clic sur un bouton (lecture…) ou nouvel onglet. */
+function clickable(node: HTMLElement, target: string, from: object) {
+  node.addEventListener('click', (e) => {
+    if ((e.target as HTMLElement).closest('button')) return
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return
+    e.preventDefault()
+    navigate(target, from)
+  })
+}
+
+function playButton(item: LibraryItem, className: string): HTMLButtonElement {
+  const playing = currentId() === item.id && isPlaying()
+  const b = iconButton(icon(playing ? 'pause' : 'play'), playing ? 'Pause' : 'Écouter', className)
+  b.addEventListener('click', (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    playItem(item)
+  })
+  return b
+}
+
 function resumeCard(item: LibraryItem): HTMLElement {
-  const b = el('button', { type: 'button', className: 'resume' + (currentId() === item.id ? ' current' : '') },
+  const target = audioTarget(item)
+  const title = el('a', { href: target, className: 'plain' }, el('strong', {}, item.book?.title ?? item.title))
+  title.setAttribute('data-link', '')
+  const card = el('div', { className: 'resume' + (currentId() === item.id ? ' current' : ''), title: 'Voir le livre audio' },
     artwork(itemArt(item), item.book?.title ?? item.title, 'resume-art'),
     el('span', { className: 'resume-text' },
-      el('strong', {}, item.book?.title ?? item.title),
+      title,
       el('small', {}, item.book?.authors.join(', ') || item.uploader || ''),
       progressBar(listened(item))),
-    el('span', { className: 'resume-play' }, icon(currentId() === item.id && isPlaying() ? 'pause' : 'play')))
-  b.addEventListener('click', () => playItem(item))
-  return b
+    playButton(item, 'resume-play'))
+  clickable(card, target, {})
+  return card
+}
+
+// --- Consultés récemment : items audio et texte dont la page a été ouverte ---
+const RECENT_ITEMS = 'getbook:recent-items'
+function recentItems(): Item[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(RECENT_ITEMS) ?? '[]')
+    return Array.isArray(v) ? v : []
+  } catch {
+    return []
+  }
+}
+function rememberItem(item: Item) {
+  // fiche allégée (le synopsis est relu sur la page)
+  const light: Item = { ...item, match: null, book: item.book ? { ...item.book, description: null } : null }
+  try {
+    localStorage.setItem(RECENT_ITEMS, JSON.stringify([light, ...recentItems().filter((i) => i.id !== item.id)].slice(0, 18)))
+  } catch {
+    /* sans conséquence */
+  }
 }
 
 function renderHome() {
@@ -252,7 +303,7 @@ function renderHome() {
     .filter((i) => !i.finished && i.position && (i.position.time > 0 || i.position.track > 0))
     .sort((a, b) => b.position!.at - a.position!.at)
     .slice(0, 6)
-  const recent = recentBooks(18)
+  const recent = recentItems()
   const seeAll = el('a', { href: '/bibliotheque', className: 'see-all' }, 'Tout afficher')
   seeAll.setAttribute('data-link', '')
   home.replaceChildren(...[
@@ -262,7 +313,7 @@ function renderHome() {
     listening.length ? el('section', { className: 'shelf' },
       el('header', {}, el('h2', {}, 'Reprendre l\'écoute'), seeAll),
       el('div', { className: 'resume-grid' }, ...listening.map(resumeCard))) : null,
-    shelf('Consultés récemment', recent.map((b) => card(b).firstElementChild as HTMLElement)),
+    shelf('Consultés récemment', recent.map((i) => itemCard(i, {}).firstElementChild as HTMLElement)),
   ].filter((n): n is HTMLElement => !!n))
 }
 
@@ -286,7 +337,6 @@ function progressBar(part: number): HTMLElement {
 let preparing: DownloadJob[] = [] // en préparation sur le serveur
 let libraryTimer = 0
 let libraryError = false
-let libraryFilter: 'all' | 'audio' | 'text' = 'all'
 
 // Items ajoutés à la main (ebooks, liens audio) : gardés sur l'appareil pour l'affichage hors ligne
 const SAVED_STORE = 'getbook:saved-items'
@@ -366,141 +416,64 @@ function renderLibrary() {
       el('p', {}, 'Sur la page d\'un livre, cherchez sa version audio ou ebook. Les livres audio préparés et les ebooks ajoutés apparaissent ici, sur tous vos appareils.'),
       go))
   }
-  const filters = el('div', { className: 'pills lib-filters', role: 'group', ariaLabel: 'Filtrer' },
-    ...([['all', 'Tout'], ['audio', `Audio · ${nAudio}`], ['text', `Ebooks · ${nText}`]] as const).map(([key, label]) => {
-      const b = el('button', { type: 'button', className: 'pill' + (libraryFilter === key ? ' accent' : '') }, label)
-      b.setAttribute('aria-pressed', String(libraryFilter === key))
-      b.addEventListener('click', () => {
-        libraryFilter = key
-        renderLibrary()
-      })
-      return b
-    }))
-  // du plus récemment écouté / ajouté au plus ancien
-  const rows: { at: number; make: (n: number) => HTMLElement }[] = []
-  if (libraryFilter !== 'text') {
-    for (const i of audioFiles) rows.push({ at: i.position?.at ?? i.addedAt, make: (n) => libraryRow(i, n) })
-    for (const e of savedAudio) rows.push({ at: e.added_at * 1000, make: (n) => savedRow(e, n) })
-  }
-  if (libraryFilter !== 'audio') for (const e of savedText) rows.push({ at: e.added_at * 1000, make: (n) => savedRow(e, n) })
-  rows.sort((a, b) => b.at - a.at)
-  libraryView.replaceChildren(...top, filters, rows.length
-    ? el('ol', { className: 'tracklist library' }, ...rows.map((r, n) => r.make(n)))
-    : el('p', { className: 'status' }, libraryFilter === 'audio' ? 'Aucun livre audio.' : 'Aucun ebook.'))
+  // par type, du plus récemment écouté / ajouté au plus ancien
+  const audio: { at: number; card: HTMLLIElement }[] = [
+    ...audioFiles.map((i) => ({ at: i.position?.at ?? i.addedAt, card: audioCard(i) })),
+    ...savedAudio.map((e) => ({ at: e.added_at * 1000, card: itemCard(e.item, { fromLibrary: true }) })),
+  ].sort((a, b) => b.at - a.at)
+  const group = (title: string, iconName: IconName, cards: HTMLLIElement[]) => cards.length
+    ? el('section', { className: 'lib-group' },
+      el('h2', {}, icon(iconName), title, el('span', { className: 'count' }, String(cards.length))),
+      el('ul', { className: 'grid items' }, ...cards))
+    : null
+  libraryView.replaceChildren(...top, ...[
+    group('Livres audio', 'headphones', audio.map((a) => a.card)),
+    group('Ebooks', 'book', savedText.sort((a, b) => b.added_at - a.added_at).map((e) => itemCard(e.item, { fromLibrary: true }))),
+  ].filter((n): n is HTMLElement => !!n))
 }
 
-function kindTag(kind: 'audio' | 'text'): HTMLElement {
-  return el('span', { className: `kind-tag ${kind}` }, kind === 'audio' ? 'Audio' : 'Ebook')
-}
-
-/** Item ajouté à la main (ebook, livre audio d'un autre site) : ouvre sa page. */
-function savedRow(entry: LibraryEntry, n: number): HTMLElement {
-  const { item } = entry
-  const target = itemPath(item)
-  const title = item.book?.title ?? item.name
-  const open = el('a', { className: 'icon-btn', href: item.url, target: '_blank', rel: 'noopener noreferrer',
-    title: `Ouvrir sur ${item.domain}` }, icon('external'))
-  open.setAttribute('aria-label', open.title)
-  const remove = iconButton(icon('trash'), 'Retirer de la bibliothèque')
-  remove.addEventListener('click', async () => {
-    remove.disabled = true
-    try {
-      await setSaved(item.id, false)
-    } catch (err) {
-      remove.disabled = false
-      return toast(err instanceof Error ? err.message : 'Impossible de retirer cet item')
-    }
-    setSavedEntries(savedEntries.filter((e) => e.item.id !== item.id))
-    knownItems.delete(item.id)
-    toast(`« ${title} » retiré de la bibliothèque`)
-    renderLibrary()
-  })
-  const titleLink = el('a', { href: target, className: 'plain' }, el('strong', {}, title))
-  titleLink.setAttribute('data-link', '')
-  const li = el('li', { className: 'track clickable', title: item.kind === 'audio' ? 'Voir le livre audio' : 'Voir l\'ebook' },
-    el('span', { className: 'track-n' }, String(n + 1)),
-    artwork(itemArtSrc(item), title, 'track-art'),
-    el('div', { className: 'track-main' },
-      el('div', { className: 'track-head' }, titleLink, kindTag(item.kind)),
-      el('small', {}, [item.book?.authors.join(', '), item.domain].filter(Boolean).join(' · ')),
-      item.book && item.name !== item.book.title ? el('small', { className: 'muted' }, item.name) : null),
-    el('span', { className: 'track-dur' }, item.duration ? formatDuration(item.duration) : ''),
-    el('div', { className: 'track-actions' }, open, remove))
-  li.addEventListener('click', (e) => {
-    const hit = (e.target as HTMLElement).closest('button, a')
-    if (hit && hit !== titleLink) return
-    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return
-    e.preventDefault()
-    e.stopPropagation()
-    knownItems.set(item.id, item)
-    navigate(target, { fromLibrary: true })
-  })
-  return li
-}
-
-function libraryRow(item: LibraryItem, n: number): HTMLElement {
+/** Livre audio préparé sur le serveur : la carte ouvre sa page, le bouton le lance. */
+function audioCard(item: LibraryItem): HTMLLIElement {
   const current = currentId() === item.id
-  const playing = current && isPlaying()
-  const play = iconButton(icon(playing ? 'pause' : 'play'), playing ? 'Pause' : 'Écouter', 'icon-btn round accent')
-  play.addEventListener('click', () => playItem(item))
-  const save = el('a', { className: 'icon-btn', href: downloadFileUrl(item.id), download: item.filename, title: 'Enregistrer le fichier' },
-    icon('save'))
-  save.setAttribute('aria-label', 'Enregistrer le fichier')
-  // administrateurs : suppression du fichier sur le serveur (pour tous les comptes)
-  const remove = user?.is_admin ? iconButton(icon('trash'), 'Supprimer du serveur', 'icon-btn danger') : null
-  remove?.addEventListener('click', async () => {
-    const name = item.book?.title ?? item.title
-    if (!confirm(`Supprimer « ${name} » du serveur ? Le fichier audio disparaîtra de la bibliothèque de tous les comptes.`)) return
-    remove.disabled = true
-    try {
-      await deleteAudio(item.id)
-    } catch (err) {
-      remove.disabled = false
-      if (!(err instanceof ApiError && err.status === 404)) return toast(err instanceof Error ? err.message : 'Suppression impossible')
-    }
-    stopItem(item.id)
-    if (item.url) {
-      serverJobs.delete(item.url)
-      media.delete(item.url)
-    }
-    removeFromLibrary(item.id)
-    toast(`« ${name} » supprimé du serveur`)
-    renderLibrary()
-  })
-  const part = listened(item)
-  const marks = item.chapters?.status === 'ready' ? item.chapters.chapters.length : 0
-  const chapters = item.tracks && item.tracks.length > 1 ? `${item.tracks.length} chapitres`
-    : marks > 1 ? `${marks} ${item.chapters?.source === 'silence' ? 'parties' : 'chapitres'}` : null
+  const target = audioTarget(item)
+  const title = item.book?.title ?? item.title
   const pos = item.position && !item.finished && (item.position.time > 0 || item.position.track > 0)
     ? (item.tracks && item.tracks.length > 1 ? `chapitre ${item.position.track + 1} · ` : '') + clock(item.position.time)
     : null
-  // la ligne ouvre la page du livre audio (à défaut celle du livre, ou une recherche de son
-  // titre) ; les boutons gardent leur rôle
-  const target = item.itemId ? `/audio/${item.itemId}`
-    : item.book ? `/livre/${encodeURIComponent(item.book.key)}`
-      : `/?${new URLSearchParams({ q: searchTitle(item.title), lang: state.lang || 'fr' })}`
-  const titleLink = el('a', { href: target, className: 'plain' }, el('strong', {}, item.book?.title ?? item.title))
-  titleLink.setAttribute('data-link', '')
-  const li = el('li', { className: 'track clickable' + (current ? ' current' : ''),
-    title: item.itemId ? 'Voir le livre audio' : item.book ? 'Voir le livre' : 'Chercher ce livre' },
-    el('span', { className: 'track-n' }, current ? icon(playing ? 'volume' : 'pause', 'icon eq') : String(n + 1)),
-    artwork(itemArt(item), item.book?.title ?? item.title, 'track-art'),
-    el('div', { className: 'track-main' },
-      el('div', { className: 'track-head' }, titleLink, kindTag('audio')),
-      el('small', {}, [item.book?.authors.join(', '), item.book ? item.title : item.uploader].filter(Boolean).join(' · ')),
-      el('div', { className: 'track-progress' }, progressBar(part),
-        el('small', {}, item.finished ? 'terminé' : pos ? `reprise à ${pos}` : 'pas encore écouté'))),
-    el('span', { className: 'track-dur' }, [chapters, item.size ? formatSize(item.size) : null].filter(Boolean).join(' · ')),
-    el('div', { className: 'track-actions' }, play, save, remove))
-  li.addEventListener('click', (e) => {
-    const hit = (e.target as HTMLElement).closest('button, a')
-    if (hit && hit !== titleLink) return // bouton lecture, enregistrer : leur propre action
-    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return // nouvel onglet : laisser faire
-    e.preventDefault()
-    e.stopPropagation()
-    navigate(target, { fromLibrary: true })
-  })
-  return li
+  const marks = item.chapters?.status === 'ready' ? item.chapters.chapters.length : 0
+  const chapters = item.tracks && item.tracks.length > 1 ? `${item.tracks.length} chapitres`
+    : marks > 1 ? `${marks} ${item.chapters?.source === 'silence' ? 'parties' : 'chapitres'}` : null
+  const link = el('a', { href: target, className: 'plain' }, title)
+  link.setAttribute('data-link', '')
+  const card = el('div', { className: 'card lib-card' + (current ? ' current' : ''), title: 'Voir le livre audio' },
+    el('div', { className: 'card-art' }, artwork(itemArt(item), title, 'cover square'),
+      playButton(item, 'card-play'),
+      chapters ? el('span', { className: 'card-badge' }, chapters) : null),
+    el('strong', { className: 'title' }, link),
+    el('span', { className: 'meta' }, item.book?.authors.join(', ') || item.uploader || ''),
+    progressBar(listened(item)),
+    el('span', { className: 'meta dim' }, item.finished ? 'terminé' : pos ? `reprise à ${pos}` : 'pas encore écouté'))
+  clickable(card, target, { fromLibrary: true })
+  return el('li', {}, card)
+}
+
+/** Administrateurs : supprime un livre audio du serveur (pour tous les comptes). */
+async function deleteServerAudio(jobId: string, url: string, name: string): Promise<boolean> {
+  if (!confirm(`Supprimer « ${name} » du serveur ? Le fichier audio disparaîtra de la bibliothèque de tous les comptes.`)) return false
+  try {
+    await deleteAudio(jobId)
+  } catch (err) {
+    if (!(err instanceof ApiError && err.status === 404)) {
+      toast(err instanceof Error ? err.message : 'Suppression impossible')
+      return false
+    }
+  }
+  stopItem(jobId)
+  serverJobs.delete(url)
+  media.delete(url)
+  removeFromLibrary(jobId)
+  toast(`« ${name} » supprimé du serveur`)
+  return true
 }
 
 const STOP = new Set(['les', 'des', 'une', 'the', 'and', 'aux', 'par', 'pour', 'dans', 'sur', 'avec', 'del', 'los', 'der', 'die', 'das'])
@@ -804,15 +777,17 @@ function webItemArt(item: Item, big = false): HTMLElement {
   return art
 }
 
-function openItem(item: Item, a: HTMLAnchorElement, e: MouseEvent) {
+function openItem(item: Item, a: HTMLAnchorElement, e: MouseEvent, from: object) {
   if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return
   e.preventDefault()
   knownItems.set(item.id, item)
-  navigate(a.getAttribute('href')!, { fromBook: true })
+  navigate(a.getAttribute('href')!, from)
 }
 
-function itemCard(item: Item): HTMLLIElement {
-  const other = item.match === 'other' && item.book
+/** Carte d'un item ; sur la page d'un livre, les items de ce livre gardent leur nom web
+ * (« Partie 1 »…), les autres prennent le titre du livre qu'ils contiennent. */
+function itemCard(item: Item, from: object = { fromBook: true }): HTMLLIElement {
+  const other = item.match !== 'same' && item.match !== 'unknown' && !!item.book
   const title = other ? item.book!.title : item.name
   const who = item.book?.authors.join(', ')
   const media = item.kind === 'audio' && isMediaUrl(item.url)
@@ -827,7 +802,7 @@ function itemCard(item: Item): HTMLLIElement {
       ? el('span', { className: 'meta dim identifying' }, 'identification…')
       : el('span', { className: 'meta dim' }, other ? item.domain : who ?? ''),
   )
-  a.addEventListener('click', (e) => openItem(item, a, e))
+  a.addEventListener('click', (e) => openItem(item, a, e, from))
   return el('li', {}, a)
 }
 
@@ -836,7 +811,7 @@ function itemSection(title: string, items: Item[], note?: string): HTMLElement |
   return el('section', { className: 'item-section' },
     el('h3', {}, title, el('span', { className: 'count' }, String(items.length))),
     note ? el('p', { className: 'status' }, note) : null,
-    el('ul', { className: 'grid items' }, ...items.map(itemCard)))
+    el('ul', { className: 'grid items' }, ...items.map((i) => itemCard(i))))
 }
 
 function renderLinks(container: HTMLElement) {
@@ -1085,11 +1060,21 @@ function renderItem(item: Item, book: Book | null, loading: boolean) {
     }
   })
 
+  const job = audio ? serverJobs.get(item.url) : undefined
+  const removeBtn = user?.is_admin && job?.status === 'done'
+    ? iconButton(icon('trash'), 'Supprimer le fichier audio du serveur', 'icon-btn danger') : null
+  removeBtn?.addEventListener('click', async () => {
+    removeBtn.disabled = true
+    if (await deleteServerAudio(job!.id, item.url, book?.title ?? item.name)) {
+      if (currentItem === item.id) renderItem(item, book, false)
+    } else removeBtn.disabled = false
+  })
+
   itemView.replaceChildren(...([
     hero,
     el('div', { className: 'actions-bar' },
       el('div', { className: 'pills' }, slot, open, saveBtn, bookLink),
-      el('div', { className: 'tools' }, copyBtn)),
+      el('div', { className: 'tools' }, copyBtn, removeBtn)),
     el('section', { className: 'item-source' },
       el('h2', {}, 'Source'),
       el('p', {}, el('a', { href: item.url, target: '_blank', rel: 'noopener noreferrer' }, item.title)),
@@ -1118,6 +1103,7 @@ async function showItem(id: string) {
   }
   if (currentItem !== id) return
   knownItems.set(id, { ...known, ...item, match: known?.match ?? item.match })
+  rememberItem(item)
   if (!item.book) return renderItem(item, null, false)
   // fiche complète du livre (synopsis…), comme sur la page livre
   const key = bookKey(item.book)

@@ -21,7 +21,7 @@ Sur la page d'un livre, les boutons **Ebook** et **Audiobook** lancent une reche
 
 Chaque résultat devient un **item** enregistré en base : *audio* (livre audio) ou *texte* (ebook) selon le type de recherche. Le serveur l'identifie : le titre web est nettoyé (« Livre audio », « YouTube », « Partie 1 »…), comparé au livre de la page, et sinon cherché dans les catalogues (titre + auteur). Les cartes sont rangées en trois sections : **ce livre**, **autres livres trouvés** (même auteur, même série… avec leur vraie jaquette) et **non identifiés**. L'identification se fait en tâche de fond : les cartes se complètent en quelques secondes.
 
-La **bibliothèque** ne contient que des items : les livres audio préparés sur le serveur (d'office) et les items ajoutés avec « Ajouter à la bibliothèque » (ebooks, livres audio d'autres sites). Un livre disponible en audio et en ebook y figure donc deux fois, chaque ligne ouvrant sa page de détail ; des filtres Tout / Audio / Ebooks trient la liste.
+La **bibliothèque** ne contient que des items : les livres audio préparés sur le serveur (d'office) et les items ajoutés avec « Ajouter à la bibliothèque » (ebooks, livres audio d'autres sites). Un livre disponible en audio et en ebook y figure donc deux fois. Elle se présente en cartes groupées par type (livres audio, ebooks) ; une carte ouvre la page de détail, son bouton lance l'écoute. Sur l'accueil, « Reprendre l'écoute » fonctionne de même et « Consultés récemment » ne montre que les items audio et texte ouverts.
 
 Une carte ouvre la page de l'item : `/audio/…` pour un livre audio (préparation et écoute du fichier, lien vers le site) ou `/ebook/…` pour un ebook (lien vers la librairie), avec le synopsis et les détails du livre identifié.
 
