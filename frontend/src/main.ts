@@ -725,7 +725,7 @@ function drawMedia(slot: HTMLElement, url: string) {
       ...keep(lic))
   }
   const btn = el('button', { type: 'button', className: 'pill' }, icon('download'), 'Audio')
-  btn.title = 'Préparer le fichier audio (.m4a) sur le serveur'
+  btn.title = 'Préparer le fichier audio (Opus) sur le serveur'
   btn.addEventListener('click', () => requestDownload(url, state.check))
   slot.replaceChildren(el('div', { className: 'dl-row' }, btn), ...keep(lic, failed))
 }

@@ -971,7 +971,7 @@ def test_download_creative_commons(client, monkeypatch):
     job = c.post("/api/downloads", json={"url": url}).json()
     done = wait_done(c, job["id"])
     assert done["status"] == "done" and done["filename"] == "Titre.m4a" and done["size"] == 500
-    assert done["format"] == "m4a" and done["phase"] is None
+    assert done["format"] == "opus" and done["phase"] is None
     r = c.get(f"/api/downloads/{job['id']}/file")
     assert r.status_code == 200 and r.content == b"audio" * 100
     assert "attachment" in r.headers["content-disposition"] and r.headers["content-type"] == "audio/mp4"
@@ -993,7 +993,7 @@ def test_download_redone_in_current_format(client, monkeypatch):
                                (jid, json.dumps(old), time.time()))
     assert c.post("/api/downloads", json={"url": url}).json()["status"] == "queued"
     done = wait_done(c, jid)
-    assert done["filename"] == "Titre.m4a" and done["format"] == "m4a"
+    assert done["filename"] == "Titre.m4a" and done["format"] == "opus"
     assert not (downloader.dir / jid / "Titre.mp3").exists()
 
 

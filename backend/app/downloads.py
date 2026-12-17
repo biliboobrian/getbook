@@ -1,6 +1,6 @@
 """Téléchargement (yt-dlp) des liens web des sites pris en charge (YouTube, Dailymotion,
 Vimeo, SoundCloud, archive.org / LibriVox). Le fichier est préparé sur le serveur à partir
-de la meilleure piste audio disponible, converti en AAC (.m4a, lisible partout) avec ffmpeg, puis
+de la meilleure piste audio disponible, converti en Opus (.opus, 64 kbit/s) avec ffmpeg, puis
 proposé au téléchargement dans l'app.
 
 La licence déclarée par la source n'est pas une condition : elle est affichée à côté du
@@ -32,10 +32,10 @@ POLICY_KEY = "licenses"  # réglage de l'administration (app_settings)
 CHECK_TTL = 7 * 24 * 3600
 CHECK_ERROR_TTL = 15 * 60
 MAX_ENTRIES = 300  # chapitres d'un livre audio (archive.org)
-# AAC (.m4a) : lu par iPhone, Android et ordinateurs ; à débit égal, nettement meilleur que
-# le MP3 (64 kbit/s ≈ MP3 128 kbit/s pour la voix), donc des fichiers deux fois plus petits
-AUDIO_FORMAT = "m4a"  # format livré ; un fichier préparé dans un autre format est refait
-AUDIO_KBPS = 64  # suffisant pour la voix (livres audio)
+# Opus (.opus) : à débit égal, le meilleur codec avec perte (devant AAC, loin devant le MP3) ;
+# lu par Chrome, Firefox, Edge (Android, ordinateurs) et les Safari récents
+AUDIO_FORMAT = "opus"  # format livré ; un fichier préparé dans un autre format est refait
+AUDIO_KBPS = 64  # largement suffisant pour la voix (livres audio)
 AUDIO_BYTES_PER_SEC = AUDIO_KBPS * 1000 / 8  # sert à estimer l'avancement de la conversion
 
 SCHEMA = """
@@ -174,7 +174,7 @@ def probe(url: str, cache_dir: Path) -> dict[str, Any]:
 
 def fetch(url: str, target: Path, cache_dir: Path, max_bytes: int, on_progress) -> None:
     """Télécharge la meilleure piste audio (ou le fichier de chaque chapitre) dans target,
-    puis la convertit en AAC (.m4a)."""
+    puis la convertit en Opus (.opus)."""
     import yt_dlp
 
     def report(info: dict, part: float, phase: str) -> None:
@@ -236,6 +236,9 @@ def fetch(url: str, target: Path, cache_dir: Path, max_bytes: int, on_progress) 
             {"key": "FFmpegExtractAudio", "preferredcodec": AUDIO_FORMAT, "preferredquality": str(AUDIO_KBPS)},
             {"key": "FFmpegMetadata"},  # titre, auteur… lisibles par les lecteurs audio
         ],
+        # piste déjà en Opus (YouTube, ~130 kbit/s) : yt-dlp la recopierait telle quelle ; ces
+        # options, placées après les siennes, imposent le réencodage au débit voulu
+        "postprocessor_args": {"extractaudio": ["-c:a", "libopus", "-b:a", f"{AUDIO_KBPS}k"]},
         "outtmpl": str(target / "%(playlist_index&{:03d} - |)s%(title).120B.%(ext)s"),
         "windowsfilenames": False,
         "max_filesize": max_bytes,
