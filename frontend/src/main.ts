@@ -241,7 +241,11 @@ function resumeCard(item: LibraryItem): HTMLElement {
 
 function renderHome() {
   if (state.q) return home.replaceChildren()
-  const listening = libraryItems().filter((i) => !i.finished).slice(0, 6)
+  // livres commencés et pas terminés, du plus récemment écouté au plus ancien
+  const listening = libraryItems()
+    .filter((i) => !i.finished && i.position && (i.position.time > 0 || i.position.track > 0))
+    .sort((a, b) => b.position!.at - a.position!.at)
+    .slice(0, 6)
   const recent = recentBooks(18)
   const seeAll = el('a', { href: '/bibliotheque', className: 'see-all' }, 'Tout afficher')
   seeAll.setAttribute('data-link', '')
