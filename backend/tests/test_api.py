@@ -887,7 +887,7 @@ def fake_ytdlp(monkeypatch, meta: dict, files: dict[str, bytes] | None = None):
         return {"title": "Titre", "license": None, "uploader": "Chaîne", "playlist": False,
                 "extractor": "Youtube"} | meta
 
-    def fetch(url, target, cache_dir, max_bytes, on_progress):
+    def fetch(url, target, cache_dir, max_bytes, on_progress, cancel=None):
         on_progress(0.5)
         on_progress(0.5, "convert")
         for name, data in (files or {"Titre.m4a": b"audio" * 100}).items():
@@ -987,7 +987,7 @@ def test_downloads_run_in_parallel(client, monkeypatch):
     fake_ytdlp(monkeypatch, {"license": None})
     lock, running, peak, release = threading.Lock(), [0], [0], threading.Event()
 
-    def fetch(url, target, cache_dir, max_bytes, on_progress):
+    def fetch(url, target, cache_dir, max_bytes, on_progress, cancel=None):
         with lock:
             running[0] += 1
             peak[0] = max(peak[0], running[0])
@@ -1008,6 +1008,96 @@ def test_downloads_run_in_parallel(client, monkeypatch):
     release.set()
     assert all(wait_done(c, j["id"])["status"] == "done" for j in jobs)
     assert peak[0] == 3
+
+
+def log_in(c, login):
+    c.cookies.clear()
+    assert c.post("/api/auth/login", json={"login": login, "password": "motdepasse"}).status_code == 200
+
+
+def blocking_fetch(monkeypatch):
+    """yt-dlp simulé qui ne finit que si on l'interrompt (ou après 5 s)."""
+    from app import downloads
+
+    def fetch(url, target, cache_dir, max_bytes, on_progress, cancel=None):
+        on_progress(0.1)
+        if cancel.wait(5):
+            (target / "partiel.part").write_bytes(b"x")
+            raise RuntimeError("DownloadCancelled")
+        (target / "Titre.opus").write_bytes(b"audio")
+
+    monkeypatch.setattr(downloads, "fetch", fetch)
+
+
+def test_download_cancelled_by_requester_or_admin(client, monkeypatch):
+    """Chaque compte interrompt ses propres demandes (en attente ou en cours) ; une préparation
+    attendue par d'autres comptes continue pour eux ; un administrateur peut tout arrêter."""
+    import asyncio
+    c = client(signed_in=False)
+    sign_in(c, "chef", admin=True)
+    sign_in(c, "anne")
+    sign_in(c, "bob")
+    fake_ytdlp(monkeypatch, {"license": None})
+    blocking_fetch(monkeypatch)
+    downloader = c.app.state.downloads
+    downloader.slots = asyncio.Semaphore(1)
+    url = lambda v: f"https://www.youtube.com/watch?v={v}"  # noqa: E731
+    log_in(c, "anne")
+    v1 = c.post("/api/downloads", json={"url": url("c1")}).json()
+    v2 = c.post("/api/downloads", json={"url": url("c2")}).json()
+    assert v1["mine"] and v1["can_cancel"] and v1["requesters"] == []
+    for _ in range(100):
+        if c.get(f"/api/downloads/{v1['id']}").json()["status"] == "running":
+            break
+        time.sleep(0.02)
+    assert c.get(f"/api/downloads/{v2['id']}").json()["status"] == "queued"
+    log_in(c, "bob")
+    seen = {j["id"]: j for j in c.get("/api/downloads").json()}
+    assert not seen[v1["id"]]["can_cancel"] and not seen[v1["id"]]["mine"]
+    assert c.post(f"/api/downloads/{v1['id']}/cancel").status_code == 403
+    assert c.post("/api/downloads", json={"url": url("c2")}).json()["mine"]  # bob l'attend aussi
+    # anne retire sa demande : bob l'attend encore, elle reste dans la file
+    log_in(c, "anne")
+    assert c.post(f"/api/downloads/{v2['id']}/cancel").json() == {"cancelled": False}
+    job = c.get(f"/api/downloads/{v2['id']}").json()
+    assert job["status"] == "queued" and not job["mine"] and not job["can_cancel"]
+    # en cours de téléchargement : arrêté, rien ne reste
+    assert c.post(f"/api/downloads/{v1['id']}/cancel").json() == {"cancelled": True}
+    assert c.get(f"/api/downloads/{v1['id']}").status_code == 404
+    assert not (downloader.dir / v1["id"]).exists()
+    assert c.post(f"/api/downloads/{v1['id']}/cancel").status_code == 404
+    # l'administrateur voit qui attend et arrête la préparation de bob
+    log_in(c, "chef")
+    job = c.get(f"/api/downloads/{v2['id']}").json()
+    assert job["can_cancel"] and not job["mine"] and [r["login"] for r in job["requesters"]] == ["bob"]
+    assert c.post(f"/api/downloads/{v2['id']}/cancel").json() == {"cancelled": True}
+    assert c.get(f"/api/downloads/{v2['id']}").status_code == 404
+    assert [j for j in c.get("/api/downloads").json() if j["status"] in ("queued", "running")] == []
+
+
+def test_cancelled_redo_keeps_previous_file(client, monkeypatch):
+    """Annuler la nouvelle préparation d'un fichier d'ancien format, encore en attente, rend l'ancien."""
+    import asyncio
+    from app.downloads import job_id
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": None})
+    blocking_fetch(monkeypatch)
+    downloader = c.app.state.downloads
+    downloader.slots = asyncio.Semaphore(1)
+    url = "https://www.youtube.com/watch?v=ancien"
+    jid = job_id(url)
+    (downloader.dir / jid).mkdir(parents=True)
+    (downloader.dir / jid / "Titre.mp3").write_bytes(b"old")
+    old = {"id": jid, "url": url, "status": "done", "filename": "Titre.mp3", "size": 3, "format": "mp3"}
+    downloader.db.conn.execute("INSERT INTO downloads (id, data, accessed_at) VALUES (?, ?, ?)",
+                               (jid, json.dumps(old), time.time()))
+    busy = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=occupe"}).json()
+    assert c.post("/api/downloads", json={"url": url}).json()["status"] == "queued"
+    assert c.post(f"/api/downloads/{jid}/cancel").json() == {"cancelled": True}
+    job = c.get(f"/api/downloads/{jid}").json()
+    assert job["status"] == "done" and job["filename"] == "Titre.mp3"
+    assert c.get(f"/api/downloads/{jid}/file").content == b"old"
+    assert c.post(f"/api/downloads/{busy['id']}/cancel").json() == {"cancelled": True}
 
 
 def test_download_redone_in_current_format(client, monkeypatch):

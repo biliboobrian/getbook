@@ -20,7 +20,7 @@ from .chapters import Chapters
 from .config import get_settings
 from .covers import CoverStore, localize
 from .db import Database
-from .downloads import BookRef, Downloader, DownloadJob, MediaCheck, Track, is_media_url, media_type
+from .downloads import BookRef, Downloader, DownloadJob, MediaCheck, Requester, Track, is_media_url, media_type
 from .fuzzy import fold, rerank
 from .items import Item, ItemKind, ItemStore
 from .licenses import LicensePolicy, LicenseRule, LicensesAdmin, describe
@@ -398,7 +398,9 @@ async def library(request: Request) -> list[LibraryEntry]:
     jobs = [j for j in await _downloader(request).all() if j.status == "done"]
     entries = await request.app.state.items.library(jobs)
     items = await localize_items(request.app.state.db, [e[0] for e in entries])
-    return [LibraryEntry(item=item, job=job, added_at=at) for item, (_, job, at) in zip(items, entries)]
+    user = current_user(request)
+    return [LibraryEntry(item=item, job=job_view(job, user) if job else None, added_at=at)
+            for item, (_, job, at) in zip(items, entries)]
 
 
 @app.put("/api/items/{item_id}/library", response_model=Item)
@@ -646,10 +648,25 @@ async def media_check(request: Request, url: Annotated[str, Query(min_length=8, 
     return await _downloader(request).check(url)
 
 
+def job_view(job: DownloadJob, user: User) -> DownloadJob:
+    """Préparation vue par un compte : la sienne ou non, interruptible ou non. Les comptes
+    qui l'attendent ne sont montrés qu'aux administrateurs (file d'attente)."""
+    active = job.status in ("queued", "running")
+    mine = active and any(r.id == user.id for r in job.requesters)
+    return job.model_copy(update={
+        "mine": mine, "can_cancel": active and (mine or user.is_admin),
+        "requesters": list(job.requesters) if active and user.is_admin else []})
+
+
+def requester(user: User) -> Requester:
+    return Requester(id=user.id, login=user.login)
+
+
 @app.get("/api/downloads", response_model=list[DownloadJob])
 async def list_downloads(request: Request) -> list[DownloadJob]:
     """Tous les livres audio préparés sur le serveur (bibliothèque), et ceux en préparation."""
-    return await _downloader(request).all()
+    user = current_user(request)
+    return [job_view(j, user) for j in await _downloader(request).all()]
 
 
 @app.post("/api/downloads", response_model=DownloadJob)
@@ -657,9 +674,28 @@ async def start_download(request: Request, body: DownloadRequest) -> DownloadJob
     if not is_media_url(body.url):
         raise HTTPException(status_code=422, detail="Site non pris en charge")
     try:
-        return await _downloader(request).start(body.url, body.book)
+        user = current_user(request)
+        return job_view(await _downloader(request).start(body.url, body.book, requester(user)), user)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+class CancelResult(BaseModel):
+    cancelled: bool  # False : demande retirée, la préparation continue pour d'autres comptes
+
+
+@app.post("/api/downloads/{jid}/cancel", response_model=CancelResult)
+async def cancel_download(request: Request, jid: Annotated[str, PathParam(pattern=r"^[0-9a-f]{20}$")]) -> CancelResult:
+    """Interrompt une préparation (attente, téléchargement, conversion) : la sienne, ou
+    n'importe laquelle pour un administrateur."""
+    user = current_user(request)
+    try:
+        done = await _downloader(request).cancel(jid, requester(user), admin=user.is_admin)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Aucune préparation en cours") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return CancelResult(cancelled=done)
 
 
 @app.put("/api/downloads/{jid}/book", response_model=DownloadJob)
@@ -670,7 +706,7 @@ async def download_book(request: Request, jid: Annotated[str, PathParam(pattern=
     job = await _downloader(request).attach_book(jid, book)
     if job is None:
         raise HTTPException(status_code=404, detail="Téléchargement inconnu")
-    return job
+    return job_view(job, current_user(request))
 
 
 @app.get("/api/downloads/{jid}", response_model=DownloadJob)
@@ -678,7 +714,7 @@ async def download_status(request: Request, jid: Annotated[str, PathParam(patter
     job = await _downloader(request).get(jid)
     if job is None:
         raise HTTPException(status_code=404, detail="Téléchargement inconnu")
-    return job
+    return job_view(job, current_user(request))
 
 
 @app.get("/api/downloads/{jid}/file")

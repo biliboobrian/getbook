@@ -324,6 +324,9 @@ export interface DownloadJob {
   error: string | null
   book?: BookRef | null
   audio?: AudioInfo | null // format de compression (relevé par ffprobe)
+  requesters?: { id: number; login: string }[] // comptes qui l'attendent (administrateurs seulement)
+  mine?: boolean // demandé par ce compte
+  can_cancel?: boolean // interruptible par ce compte (le sien, ou administrateur)
 }
 
 /** Format de compression d'un fichier audio. */
@@ -397,6 +400,11 @@ export function sourceThumbnail(url: string | undefined): string | null {
 /** Tous les livres audio du serveur (prêts ou en préparation). */
 export function listDownloads(): Promise<DownloadJob[]> {
   return get('/api/downloads')
+}
+
+/** Interrompt une préparation ; cancelled false : demande retirée, elle continue pour d'autres comptes. */
+export function cancelDownload(id: string): Promise<{ cancelled: boolean }> {
+  return send('POST', `/api/downloads/${id}/cancel`)
 }
 
 export function downloadStatus(id: string): Promise<DownloadJob> {

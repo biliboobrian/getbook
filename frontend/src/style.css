@@ -330,6 +330,11 @@ a.plain { text-decoration: none; min-width: 0; display: grid; }
 
 /* Bouton audio / progression / écoute à côté d'un lien */
 .dl { display: grid; justify-items: end; gap: 0.2rem; }
+.icon-btn.cancel { width: 32px; height: 32px; color: var(--muted); }
+.icon-btn.cancel:hover { color: var(--danger); }
+.icon-btn.cancel .icon { width: 18px; height: 18px; }
+.track .requesters { display: block; color: var(--dim); }
+.track.preparing.mine .requesters { color: var(--accent); }
 .dl-row { display: flex; align-items: center; gap: 0.25rem; }
 .dl-row.busy { gap: 0.5rem; color: var(--muted); font-size: 0.82rem; white-space: nowrap; }
 .dl .license { color: var(--dim); font-size: 0.75rem; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

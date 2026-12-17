@@ -2,7 +2,7 @@ import './style.css'
 import { registerSW } from 'virtual:pwa-register'
 import {
   attachBook, checkMedia, downloadFileUrl, formatAudio, sourceThumbnail, downloadStatus, formatDuration, formatSize, isMediaUrl, listDownloads, shortLicense,
-  startDownload, type DownloadJob, type MediaCheck,
+  startDownload, cancelDownload, type DownloadJob, type MediaCheck,
   ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getItem, getItems, itemPath, recallBook,
   rememberBook, searchBooks, type Book, type BookItems, type Item, type LinkKind,
   currentUser, deleteAudio, getLibrary, onUnauthorized, setSaved, type LibraryEntry, type User,
@@ -381,14 +381,58 @@ function preparingRow(job: DownloadJob): HTMLElement {
   ring.style.setProperty('--p', String(job.status === 'queued' ? 0 : p))
   const step = job.status === 'queued' ? 'en attente…'
     : `${job.phase === 'convert' ? 'conversion audio' : 'téléchargement'} ${Math.round(p * 100)} %`
-  return el('li', { className: 'track preparing' },
+  // administrateurs : comptes qui attendent ce fichier
+  const who = job.requesters?.length ? `demandé par ${job.requesters.map((r) => r.login).join(', ')}`
+    : job.mine ? 'votre demande' : ''
+  return el('li', { className: 'track preparing' + (job.mine ? ' mine' : '') },
     el('span', { className: 'track-n' }, ring),
     artwork(job.book?.cover ?? sourceThumbnail(job.url), job.book?.title ?? job.title ?? '?', 'track-art'),
     el('div', { className: 'track-main' },
       el('strong', {}, job.book?.title ?? job.title ?? 'Sans titre'),
-      el('small', {}, [job.book?.authors.join(', '), job.book ? job.title : job.uploader].filter(Boolean).join(' · '))),
+      el('small', {}, [job.book?.authors.join(', '), job.book ? job.title : job.uploader].filter(Boolean).join(' · ')),
+      who ? el('small', { className: 'requesters' }, who) : null),
     el('span', { className: 'track-dur' }, ''),
-    el('div', { className: 'track-actions' }, el('small', { className: 'muted' }, step)))
+    el('div', { className: 'track-actions' }, el('small', { className: 'muted' }, step), cancelButton(job)))
+}
+
+/** Bouton « Interrompre » d'une préparation (la sienne, ou toutes pour un administrateur). */
+function cancelButton(job: DownloadJob, url = job.url): HTMLElement | null {
+  if (!job.can_cancel) return null
+  const btn = el('button', { type: 'button', className: 'icon-btn cancel', title: 'Interrompre la préparation' }, icon('close'))
+  btn.setAttribute('aria-label', btn.title)
+  btn.addEventListener('click', async (e) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const name = job.book?.title ?? job.title ?? 'ce livre audio'
+    const others = !job.mine || (job.requesters?.length ?? 0) > 1
+    // en cours : le travail fait est perdu ; demande d'autres comptes (administrateur) : prévenir
+    if ((job.status === 'running' || others) && !confirm(
+      `Interrompre la préparation de « ${name} » ?` +
+      (job.status === 'running' ? ' Le téléchargement déjà fait sera perdu.' : '') +
+      (!job.mine ? ' Elle a été demandée par un autre compte.' : ''))) return
+    btn.disabled = true
+    try {
+      const { cancelled } = await cancelDownload(job.id)
+      if (cancelled) {
+        forgetJob(url)
+        toast(`Préparation de « ${name} » interrompue`)
+      } else {
+        toast('Votre demande est retirée : la préparation continue pour d\'autres comptes')
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) forgetJob(url) // déjà terminée ou arrêtée
+      else toast(err instanceof Error ? err.message : 'Interruption impossible')
+    }
+    refreshServerLibrary()
+  })
+  return btn
+}
+
+/** Préparation disparue du serveur (interrompue) : le bouton « Audio » revient. */
+function forgetJob(url: string) {
+  serverJobs.delete(url)
+  const state = media.get(url)
+  if (state) setMedia(url, { step: 'ready', check: state.check })
 }
 
 /** Onglets de la bibliothèque : livres présents / file d'attente du serveur. */
@@ -759,7 +803,8 @@ function drawMedia(slot: HTMLElement, url: string) {
     ring.style.setProperty('--p', String(state.job.status === 'queued' ? 0 : p))
     return slot.replaceChildren(
       el('div', { className: 'dl-row busy' }, ring,
-        el('small', {}, `${step}${state.job.status === 'running' ? ` ${Math.round(p * 100)} %` : '…'}`)),
+        el('small', {}, `${step}${state.job.status === 'running' ? ` ${Math.round(p * 100)} %` : '…'}`),
+        cancelButton(state.job, url)),
       ...keep(lic))
   }
   const btn = el('button', { type: 'button', className: 'pill' }, icon('download'), 'Audio')
@@ -795,8 +840,9 @@ async function pollDownload(url: string, check: MediaCheck | undefined, job: Dow
       }
     }
     if (job.status === 'error') setMedia(url, { step: 'failed', check, error: job.error ?? 'échec du téléchargement' })
-  } catch {
-    setMedia(url, { step: 'failed', check, error: 'serveur injoignable' })
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) forgetJob(url) // préparation interrompue
+    else setMedia(url, { step: 'failed', check, error: 'serveur injoignable' })
   } finally {
     polling.delete(job.id)
   }
