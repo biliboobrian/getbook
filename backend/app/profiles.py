@@ -60,6 +60,8 @@ class LinkProfile(BaseModel):
     # durée minimale (minutes) : résultat plus court masqué (extraits, bandes-annonces) ; 0 = pas de filtre
     min_duration: int = Field(default=0, ge=0, le=6000)
     require_duration: bool = False  # masquer aussi les résultats dont la durée est inconnue
+    # type des items créés : audio (livre audio) ou texte (ebook) ; vide = déduit de l'identifiant
+    item_kind: Literal["audio", "text"] | None = None
 
     @field_validator("queries")
     @classmethod
@@ -85,6 +87,10 @@ class LinkProfile(BaseModel):
         return _domains(values)
 
     @property
+    def kind(self) -> Literal["audio", "text"]:
+        return self.item_kind or ("audio" if "audio" in self.key else "text")
+
+    @property
     def version(self) -> str:
         """Change à chaque modification : invalide les liens en cache."""
         return hashlib.sha1(self.model_dump_json().encode()).hexdigest()[:10]
@@ -95,6 +101,7 @@ class LinkKind(BaseModel):
     key: str
     label: str
     icon: str
+    item_kind: Literal["audio", "text"] = "text"
 
 
 def render(template: str, book: Book) -> str:
@@ -114,12 +121,12 @@ def render(template: str, book: Book) -> str:
 
 DEFAULT_PROFILES = [
     LinkProfile(
-        key="ebook", label="Ebook", icon="📖", order=1, mode="all",
+        key="ebook", label="Ebook", icon="📖", order=1, mode="all", item_kind="text",
         queries=['"{title}" {author} ebook epub', '"{title}" {author} ebook'],
         prefer_domains=["kobo.com", "vivlio.com", "fnac.com", "leslibraires.fr", "amazon.fr"],
     ),
     LinkProfile(
-        key="audiobook", label="Audiobook", icon="🎧", order=2, mode="all",
+        key="audiobook", label="Audiobook", icon="🎧", order=2, mode="all", item_kind="audio",
         queries=['"{title}" {author} livre audio', '"{title}" {author} audiobook'],
         prefer_domains=["audible.fr", "bookdoreille.com", "lizzie.audio", "kobo.com"],
     ),

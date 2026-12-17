@@ -146,6 +146,7 @@ def client():
         app.state.db.conn.execute("DELETE FROM media_probes")
         app.state.db.conn.execute("DELETE FROM downloads")
         app.state.db.conn.execute("DELETE FROM download_chapters")
+        app.state.db.conn.execute("DELETE FROM items")
         shutil.rmtree(app.state.downloads.dir, ignore_errors=True)
         shutil.rmtree(app.state.covers.dir, ignore_errors=True)
         app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(handler_factory(**kw)))
@@ -1450,3 +1451,107 @@ def test_no_chapters_for_short_file(client, monkeypatch):
     wait_done(c, job["id"])
     assert wait_chapters(c, job["id"]) == {"status": "none", "source": None, "chapters": []}
     assert c.get("/api/downloads/00000000000000000000/chapters").status_code == 404
+
+
+# --- items : résultats web identifiés (livre audio / ebook) ---
+def test_item_names_cleaned():
+    from app.items import catalog_queries, catalog_query, clean_name
+    t = "Le seigneur des anneaux : Livre 3 - Livre Audio (Les Deux Tours - Partie 1) - YouTube"
+    assert clean_name(t, "youtube.com") == "Le seigneur des anneaux – Livre 3 – Les Deux Tours – Partie 1"
+    assert catalog_query(t, "youtube.com") == "Le seigneur des anneaux Les Deux Tours"
+    t = "Marc Levy - Les Évadées - Partie 1 | Livres Audio Gratuit Complet"
+    assert clean_name(t, "youtube.com") == "Marc Levy – Les Évadées – Partie 1"
+    assert catalog_query(t, "youtube.com") == "Marc Levy Les Évadées"
+    t = "L'Étranger - ebook (ePub) - Albert Camus - Achat ebook | fnac"
+    assert clean_name(t, "fnac.com") == "L'Étranger – Albert Camus"
+    assert clean_name("Les Évadées - Partie 1 Ebook au format ePub à télécharger - Vivlio",
+                      "shop.vivlio.com") == "Les Évadées – Partie 1"
+    t = "Les Évadées eBook de Marc Levy - EPUB Livre | Rakuten Kobo France"
+    assert clean_name(t, "kobo.com") == "Les Évadées de Marc Levy"
+    assert catalog_query("`Le Seigneur des anneaux – Partie 2 – Auteur inconnu | Fantaisie | Livre Audio`",
+                         "youtube.com") == "Le Seigneur des anneaux"
+    assert catalog_queries("La fille de papier de Guillaume Musso | Thriller psychologique Livre Audio",
+                           "youtube.com") == ["La fille de papier de Guillaume Musso"]
+    assert catalog_queries("Marc Levy - La première nuit", "youtube.com") == [
+        "Marc Levy La première nuit", "Marc Levy", "La première nuit"]
+
+
+def test_best_match_prefers_cited_author():
+    from app.items import best_match
+    from app.models import Book
+    guide = Book(id="g", title="Une autre idée du bonheur de Marc Levy", authors=["Sybille Mortier"])
+    real = Book(id="r", title="Une autre idée du bonheur", authors=["Marc Levy"])
+    assert best_match([guide, real], "Marc Levy - Une autre idée du bonheur | Livres Audio", None) is real
+    whole = Book(id="s", title="Le Seigneur des anneaux", authors=["J.R.R. Tolkien"])
+    part = Book(id="t", title="Les Deux Tours", authors=["J.R.R. Tolkien"])
+    assert best_match([whole, part], "Le seigneur des anneaux : Livre 3 (Les Deux Tours - Partie 1)", None) is part
+    p1 = Book(id="p1", title="Les Évadées. Partie 1", authors=["Marc Levy"])
+    p2 = Book(id="p2", title="Les Évadées. Partie 2", authors=["Marc Levy"])
+    assert best_match([p2, p1], "Marc Levy - Les Évadées - Partie 1 | Livres Audio", None) is p1
+
+
+def test_item_matches_book():
+    from app.items import matches_book, same_work
+    from app.models import Book
+    evadees = Book(id="a", title="Les Evadées. partie 1", authors=["Marc Lévy"])
+    assert matches_book(evadees, "Marc Levy - Les Évadées - Partie 2 | Livres Audio Gratuit Complet")
+    assert not matches_book(evadees, "Marc Lévy - Une fille comme elle | Livres Audio Gratuit Complet")
+    assert not matches_book(evadees, "Les évadés de la nuit")  # titre d'un mot : auteur exigé
+    sda = Book(id="b", title="Le Seigneur des anneaux", authors=["J.R.R. Tolkien"])
+    assert matches_book(sda, "Le seigneur des anneaux : Livre 5 - Livre Audio (Le Retour du Roi - Partie 1)")
+    assert not matches_book(sda, "Contes & Légendes inachevés - Le Premier Age - Tome 1")
+    assert not matches_book(Book(id="w", title="Deux pour tous", authors=["Martin Winckler"]),
+                            "Tous les ebooks de Marc LEVY en MP3 et EPUB - Numilog.com")
+    assert same_work(evadees, Book(id="c", title="Les évadées : roman", authors=["Levy, Marc"]))
+    assert not same_work(evadees, Book(id="d", title="Les évadées", authors=["Jean Dupont"]))
+
+
+AUDIO_RESULTS = {"results": [
+    {"title": "Albert Camus - L'Étranger - Partie 1 | Livre audio", "url": "https://www.youtube.com/watch?v=etr1",
+     "thumbnail": "https://i.ytimg.com/vi/etr1/hqdefault.jpg", "length": 7200},
+    {"title": "Albert Camus - La Peste | Livre audio complet", "url": "https://www.youtube.com/watch?v=peste"},
+    {"title": "Musique relaxante pour dormir", "url": "https://www.youtube.com/watch?v=zzz"},
+]}
+
+
+def wait_items(c, path):
+    for _ in range(100):
+        body = c.get(path).json()
+        if not body["pending"]:
+            return body
+        time.sleep(0.05)
+    raise AssertionError("identification trop longue")
+
+
+def test_items_identified_and_saved(client, monkeypatch):
+    c = searx_client(client, monkeypatch, answer=lambda q: AUDIO_RESULTS)
+    assert {k["key"]: k["item_kind"] for k in c.get("/api/link-kinds").json()} == {"ebook": "text", "audiobook": "audio"}
+    path = "/api/books/9782070360024/items/audiobook"
+    first = c.get(path).json()
+    assert first["item_kind"] == "audio" and len(first["items"]) == 3
+    by_url = {i["url"]: i for i in first["items"]}
+    same = by_url["https://www.youtube.com/watch?v=etr1"]
+    # le résultat qui cite le livre de la page est identifié tout de suite
+    assert same["status"] == "ready" and same["match"] == "same" and same["book"]["title"] == "L'Étranger"
+    assert same["name"] == "Albert Camus – L'Étranger – Partie 1" and same["duration"] == 120
+    assert same["thumbnail"] == "https://i.ytimg.com/vi/etr1/hqdefault.jpg" and same["kind"] == "audio"
+    body = wait_items(c, path)  # les autres : cherchés dans les catalogues en tâche de fond
+    by_url = {i["url"]: i for i in body["items"]}
+    peste = by_url["https://www.youtube.com/watch?v=peste"]
+    assert peste["match"] == "other" and peste["book"]["title"] == "La Peste"
+    assert peste["book"]["authors"] == ["Albert Camus"]
+    assert by_url["https://www.youtube.com/watch?v=zzz"]["match"] == "unknown"
+    assert by_url["https://www.youtube.com/watch?v=zzz"]["book"] is None
+    # enregistrés : page détail de l'item
+    item = c.get(f"/api/items/{peste['id']}").json()
+    assert item["book"]["title"] == "La Peste" and item["kind"] == "audio" and item["match"] is None
+    assert c.get("/api/items/0000000000000000").status_code == 404
+    assert app.state.db.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 3
+
+
+def test_ebook_items_are_text(client, monkeypatch):
+    c = searx_client(client, monkeypatch)
+    body = wait_items(c, "/api/books/9782070360024/items/ebook")
+    assert body["item_kind"] == "text"
+    fnac = next(i for i in body["items"] if i["domain"] == "fnac.com")
+    assert fnac["kind"] == "text" and fnac["match"] == "same" and fnac["name"] == "L'Étranger – Albert Camus"

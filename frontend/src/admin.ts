@@ -22,6 +22,7 @@ interface LinkProfile {
   only_domains: string[]
   min_duration: number
   require_duration: boolean
+  item_kind?: 'audio' | 'text' | null
 }
 
 interface LicenseInfo {
@@ -185,7 +186,7 @@ let selected: string | null = sessionStorage.getItem(SELECTED_KEY)
 const EMPTY: LinkProfile = {
   key: '', label: '', icon: '🔎', enabled: true, order: 10, queries: ['"{title}" {author} '],
   mode: 'all', language: 'auto', categories: 'general', engines: '', max_results: 15,
-  prefer_domains: [], exclude_domains: [], only_domains: [], min_duration: 0, require_duration: false,
+  prefer_domains: [], exclude_domains: [], only_domains: [], min_duration: 0, require_duration: false, item_kind: 'text',
 }
 
 async function start() {
@@ -484,6 +485,10 @@ function renderEditor() {
   const iconInput = el('input', { value: p.icon, maxLength: 8, className: 'narrow' })
   const order = el('input', { type: 'number', value: String(p.order), className: 'narrow' })
   const enabled = el('input', { type: 'checkbox', checked: p.enabled })
+  const kindOf = p.item_kind ?? (p.key.includes('audio') ? 'audio' : 'text')
+  const itemKind = el('select', {},
+    el('option', { value: 'audio', selected: kindOf === 'audio' }, 'Livre audio (page audio)'),
+    el('option', { value: 'text', selected: kindOf === 'text' }, 'Texte / ebook (page texte)'))
   const queries = el('textarea', { value: p.queries.join('\n'), rows: 5, spellcheck: false })
   const mode = el('select', {},
     el('option', { value: 'all', selected: p.mode === 'all' }, 'Toutes les requêtes (résultats fusionnés)'),
@@ -533,6 +538,7 @@ function renderEditor() {
     prefer_domains: lines(prefer), exclude_domains: lines(exclude), only_domains: lines(only),
     min_duration: Math.max(0, Math.round(Number(minDuration.value) || 0)),
     require_duration: requireDuration.checked,
+    item_kind: itemKind.value as 'audio' | 'text',
   })
 
   const status = el('p', { className: 'status', role: 'status' })
@@ -580,6 +586,7 @@ function renderEditor() {
         field('Icône', iconInput),
         field('Identifiant', key, isNew ? 'minuscules, chiffres, tirets' : 'non modifiable'),
         field('Ordre', order),
+        field('Résultats', itemKind, 'type des items créés'),
         el('label', { className: 'field checkbox' }, enabled, el('span', {}, 'Actif')))),
     el('fieldset', { className: 'panel' },
       el('legend', {}, 'Requêtes'),

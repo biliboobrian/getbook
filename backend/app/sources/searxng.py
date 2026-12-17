@@ -23,6 +23,7 @@ class WebLink(BaseModel):
     query: int = 0  # index de la requête qui l'a trouvé
     preferred: bool = False
     duration: int | None = None  # minutes, si connue
+    thumbnail: str | None = None  # vignette (vidéos)
 
 
 class QueryRun(BaseModel):
@@ -169,8 +170,11 @@ async def run_profile(client: httpx.AsyncClient, base_url: str, book: Book, prof
         if too_short(minutes, profile):
             short += 1
             continue
+        thumb = r.get("thumbnail") or r.get("img_src") or None
+        if not (isinstance(thumb, str) and thumb.startswith(("https://", "http://"))):
+            thumb = None
         out.append(WebLink(title=r.get("title") or url, url=url, content=r.get("content") or None,
-                           domain=host, query=i, duration=minutes,
+                           domain=host, query=i, duration=minutes, thumbnail=thumb,
                            preferred=_matches(host, profile.prefer_domains) is not None))
     # sites préférés d'abord (dans l'ordre de la liste), le reste dans l'ordre trouvé
     rank = {id(x): _matches(x.domain, profile.prefer_domains) for x in out}

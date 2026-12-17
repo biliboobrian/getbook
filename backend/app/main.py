@@ -22,6 +22,7 @@ from .covers import CoverStore, localize
 from .db import Database
 from .downloads import BookRef, Downloader, DownloadJob, MediaCheck, Track, is_media_url, media_type
 from .fuzzy import fold, rerank
+from .items import Item, ItemKind, ItemStore
 from .licenses import LicensePolicy, LicenseRule, LicensesAdmin, describe
 from .merge import merge
 from .models import Book, DescriptionResponse, SearchResponse
@@ -42,6 +43,13 @@ async def lifespan(app: FastAPI):
     if await app.state.accounts.setup(setup_token):
         log.warning("Aucun compte : créez le compte administrateur avec le lien /inscription/%s", setup_token)
     app.state.covers = CoverStore(app.state.db, data / "covers")
+
+    async def catalog(q: str, lang: str | None) -> list[Book]:
+        found = await find_books(app, q, lang, 1, 10)
+        if found is None:
+            raise RuntimeError("aucune source disponible")
+        return found[0]
+    app.state.items = ItemStore(app.state.db, catalog)
     app.state.downloads = Downloader(
         app.state.db, data / "downloads", max_bytes=settings.download_max_file_mb * 1024 * 1024,
         max_total=int(settings.downloads_max_gb * 1024 ** 3), keep=settings.downloads_keep_days * 24 * 3600)
@@ -190,6 +198,34 @@ def search_key(q: str, lang: str | None, page: int, limit: int) -> str:
     return f"{' '.join(fold(q).split())}|{lang or ''}|{page}|{limit}"
 
 
+async def find_books(app: FastAPI, q: str, lang: str | None, page: int = 1, limit: int = 20,
+                     ) -> tuple[list[Book], list[str]] | None:
+    """Recherche catalogue servie depuis le cache serveur tant qu'il est valide ; sinon les
+    sources sont interrogées et le résultat enregistré. Si toutes les sources tombent, la
+    dernière version connue (None s'il n'y en a pas). Fiches non localisées."""
+    db: Database = app.state.db
+    q = q.strip()
+    key = search_key(q, lang, page, limit)
+    cached = await db.run(db.get_search, key)
+    if cached and cached[2]:
+        return cached[0], cached[1]
+
+    isbn = looks_like_isbn(q)
+    lists, errors = await query_sources(app.state.http, q, isbn, lang, page, limit)
+    if not lists:
+        if cached:  # cache périmé, mais mieux que rien
+            return cached[0], errors + ["résultats en cache"]
+        return None
+
+    books = merge(*lists)
+    if not isbn:
+        books = rerank(books, q)
+    books = await db.run(db.save_books, books)
+    ttl = settings.search_ttl if not errors else settings.partial_search_ttl
+    await db.run(db.save_search, key, books, errors, ttl)
+    return books, errors
+
+
 @app.get("/api/books", response_model=SearchResponse)
 async def search_books(
     request: Request,
@@ -198,33 +234,12 @@ async def search_books(
     page: Annotated[int, Query(ge=1, le=20)] = 1,
     limit: Annotated[int, Query(ge=1, le=40)] = 20,
 ) -> SearchResponse:
-    """Recherche servie depuis le cache serveur tant qu'il est valide ; sinon les sources
-    sont interrogées et le résultat enregistré. Si toutes les sources tombent, la dernière
-    version connue est renvoyée."""
-    db: Database = request.app.state.db
-    q = q.strip()
-    lang = lang or None
-    key = search_key(q, lang, page, limit)
-    cached = await db.run(db.get_search, key)
-    if cached and cached[2]:
-        books, errors, _ = cached
-        return SearchResponse(query=q, books=await respond(db, books), errors=errors)
-
-    isbn = looks_like_isbn(q)
-    lists, errors = await query_sources(request.app.state.http, q, isbn, lang, page, limit)
-    if not lists:
-        if cached:  # cache périmé, mais mieux que rien
-            return SearchResponse(query=q, books=await respond(db, cached[0]),
-                                  errors=errors + ["résultats en cache"])
+    """Recherche de livres (cache serveur, voir find_books)."""
+    found = await find_books(request.app, q, lang or None, page, limit)
+    if found is None:
         raise HTTPException(status_code=502, detail="Aucune source disponible")
-
-    books = merge(*lists)
-    if not isbn:
-        books = rerank(books, q)
-    books = await db.run(db.save_books, books)
-    ttl = settings.search_ttl if not errors else settings.partial_search_ttl
-    await db.run(db.save_search, key, books, errors, ttl)
-    return SearchResponse(query=q, books=await respond(db, books), errors=errors)
+    books, errors = found
+    return SearchResponse(query=q.strip(), books=await respond(request.app.state.db, books), errors=errors)
 
 
 @app.get("/api/books/{book_id}", response_model=Book)
@@ -288,7 +303,7 @@ async def link_kinds(request: Request) -> list[LinkKind]:
     if not settings.searxng_url:
         return []
     db: Database = request.app.state.db
-    return [LinkKind(key=p.key, label=p.label, icon=p.icon)
+    return [LinkKind(key=p.key, label=p.label, icon=p.icon, item_kind=p.kind)
             for p in await db.run(db.list_profiles) if p.enabled]
 
 
@@ -327,6 +342,54 @@ async def book_links(
     if links.results:
         await db.run(db.save_links, key, links.model_dump_json(), settings.web_links_ttl)
     return links
+
+
+class BookItems(BaseModel):
+    kind: str  # type de recherche (ebook, audiobook…)
+    label: str
+    item_kind: ItemKind
+    queries: list[searxng.QueryRun]
+    too_short: int = 0
+    pending: int = 0  # items encore en cours d'identification
+    items: list[Item]
+
+
+async def localize_items(db: Database, items: list[Item]) -> list[Item]:
+    books = [i.book for i in items if i.book]
+    if not books:
+        return items
+    local = {b.id: b for b in await respond(db, books)}
+    return [i.model_copy(update={"book": local.get(i.book.id, i.book)}) if i.book else i for i in items]
+
+
+@app.get("/api/books/{book_id}/items/{kind}", response_model=BookItems)
+async def book_items(
+    request: Request,
+    book_id: Annotated[str, PathParam(max_length=80)],
+    kind: Annotated[str, PathParam(pattern=r"^[a-z0-9][a-z0-9-]{0,30}$")],
+    lang: Annotated[str | None, Query(max_length=5)] = "fr",
+) -> BookItems:
+    """Résultats d'une recherche web (ebook, livre audio…) devenus des items enregistrés,
+    chacun rattaché au livre qu'il contient : ce livre (same), un autre livre (other) ou
+    inconnu. Les items à identifier sont « pending » : redemander jusqu'à pending = 0."""
+    links = await book_links(request, book_id, kind, lang)
+    db: Database = request.app.state.db
+    profile = await db.run(db.get_profile, kind)
+    page = await _book_for_links(request, book_id, lang or "fr")
+    store: ItemStore = request.app.state.items
+    items = await store.for_links(profile.kind, kind, links.results, page, lang or None)
+    return BookItems(kind=kind, label=links.label, item_kind=profile.kind, queries=links.queries,
+                     too_short=links.too_short, pending=sum(i.status == "pending" for i in items),
+                     items=await localize_items(db, items))
+
+
+@app.get("/api/items/{item_id}", response_model=Item)
+async def get_item(request: Request, item_id: Annotated[str, PathParam(pattern=r"^[0-9a-f]{16}$")]) -> Item:
+    """Item (livre audio ou ebook trouvé sur le web) et le livre qu'il contient."""
+    item = await request.app.state.items.get(item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Item inconnu")
+    return (await localize_items(request.app.state.db, [item]))[0]
 
 
 # ---------- administration ----------

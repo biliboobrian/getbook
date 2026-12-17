@@ -3,8 +3,8 @@ import { registerSW } from 'virtual:pwa-register'
 import {
   attachBook, checkMedia, downloadFileUrl, sourceThumbnail, downloadStatus, formatDuration, formatSize, isMediaUrl, listDownloads, shortLicense,
   startDownload, type DownloadJob, type MediaCheck,
-  ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getLinks, recallBook, recentBooks, rememberBook,
-  searchBooks, type Book, type LinkKind, type WebLinks,
+  ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getItem, getItems, itemPath, recallBook, recentBooks,
+  rememberBook, searchBooks, type Book, type BookItems, type Item, type LinkKind,
   currentUser, deleteAudio, onUnauthorized, type User,
 } from './api'
 import { renderAccount, showLogin, showRegister } from './account'
@@ -21,6 +21,7 @@ registerSW({ immediate: true })
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector<T>(sel)!
 const searchView = $<HTMLElement>('#search-view')
 const bookView = $<HTMLElement>('#book-view')
+const itemView = $<HTMLElement>('#item-view')
 const libraryView = $<HTMLElement>('#library-view')
 const accountView = $<HTMLElement>('#account-view')
 const shareBtn = $<HTMLButtonElement>('#share-btn')
@@ -110,7 +111,7 @@ document.addEventListener('click', (e) => {
 window.addEventListener('popstate', route)
 
 function show(view: HTMLElement, nav: 'search' | 'library' | 'account' | null) {
-  for (const v of [searchView, bookView, libraryView, accountView]) v.hidden = v !== view
+  for (const v of [searchView, bookView, itemView, libraryView, accountView]) v.hidden = v !== view
   for (const a of document.querySelectorAll<HTMLElement>('[data-nav]')) {
     if (a.dataset.nav === nav) a.setAttribute('aria-current', 'page')
     else a.removeAttribute('aria-current')
@@ -120,6 +121,7 @@ function show(view: HTMLElement, nav: 'search' | 'library' | 'account' | null) {
 function route() {
   if (!signedIn) return
   const match = location.pathname.match(/^\/livre\/([^/]+)\/?$/)
+  const itemMatch = location.pathname.match(/^\/(?:audio|ebook)\/([0-9a-f]{16})\/?$/)
   if (/^\/compte\/?$/.test(location.pathname)) {
     show(accountView, 'account')
     window.scrollTo(0, 0)
@@ -128,6 +130,10 @@ function route() {
     show(bookView, null)
     window.scrollTo(0, 0)
     showBook(decodeURIComponent(match[1]))
+  } else if (itemMatch) {
+    show(itemView, null)
+    window.scrollTo(0, 0)
+    showItem(itemMatch[1])
   } else if (/^\/bibliotheque\/?$/.test(location.pathname)) {
     show(libraryView, 'library')
     document.title = 'Bibliothèque — GetBook'
@@ -443,12 +449,16 @@ onPlayerChange(refreshListening)
 // --- Page livre ---
 let currentKey = ''
 
-// Liens ebook / livre audio de la page affichée (gardés si la fiche se met à jour)
-type LinksState = { kind: LinkKind; status: 'loading' | 'done' | 'error'; data?: WebLinks; error?: string }
+// Résultats ebook / livre audio de la page affichée (gardés si la fiche se met à jour, ou
+// le temps d'aller voir un item et de revenir)
+type LinksState = { kind: LinkKind; status: 'loading' | 'done' | 'error'; data?: BookItems; error?: string }
 let linksState: LinksState | null = null
-// Zone des liens actuellement affichée : la page est redessinée quand la fiche se met à jour,
+let linksRun = {} // recherche en cours (une nouvelle remplace la précédente)
+// Zone des résultats actuellement affichée : la page est redessinée quand la fiche se met à jour,
 // la réponse doit aller dans la zone visible et non dans celle du clic
 let linksContainer: HTMLElement | null = null
+// Items déjà reçus : page détail affichée tout de suite
+const knownItems = new Map<string, Item>()
 
 // Boutons de recherche web (types configurés dans /admin)
 let linkKinds: LinkKind[] = cachedLinkKinds()
@@ -537,11 +547,9 @@ function follow(url: string, check: MediaCheck | undefined, job: DownloadJob) {
   if (job.status === 'queued' || job.status === 'running') pollDownload(url, check, job)
 }
 
-function mediaSlot(url: string, book: Book | null): HTMLElement | null {
-  if (!isMediaUrl(url)) return null
+/** Suit l'état de préparation d'un lien (pastille, bouton) ; licence contrôlée si demandé. */
+function trackMedia(url: string, book: Book | null, checkLicense: boolean) {
   if (book) mediaBook.set(url, libraryBook(book))
-  const slot = el('div', { className: 'dl' })
-  slot.dataset.url = url
   if (!media.has(url)) {
     media.set(url, { step: 'ready' })
     const job = serverJobs.get(url)
@@ -549,9 +557,19 @@ function mediaSlot(url: string, book: Book | null): HTMLElement | null {
       follow(url, undefined, job)
       linkBook(url, job)
     }
+  }
+  const state = media.get(url)!
+  if (checkLicense && !state.check && !checkQueue.includes(url)) {
     checkQueue.push(url)
     pumpChecks()
   }
+}
+
+function mediaSlot(url: string, book: Book | null): HTMLElement | null {
+  if (!isMediaUrl(url)) return null
+  trackMedia(url, book, true)
+  const slot = el('div', { className: 'dl' })
+  slot.dataset.url = url
   drawMedia(slot, url)
   return slot
 }
@@ -674,62 +692,144 @@ async function pollDownload(url: string, check: MediaCheck | undefined, job: Dow
   }
 }
 
+// --- Cartes des items (résultats web identifiés) ---
+function webItemArt(item: Item, big = false): HTMLElement {
+  const thumb = item.thumbnail ?? sourceThumbnail(item.url)
+  const bookArt = item.book ? (big ? item.book.cover_url ?? item.book.thumbnail_url : item.book.thumbnail_url ?? item.book.cover_url) : null
+  // livre audio : la vignette de la vidéo distingue les parties ; ebook : la jaquette du livre
+  const src = item.kind === 'audio' ? thumb ?? bookArt : bookArt ?? thumb
+  const art = artwork(src ?? null, item.book?.title ?? item.name, `cover${item.kind === 'audio' ? ' square' : ''}${big ? ' big' : ''}`, big)
+  art.setAttribute('alt', big ? `Visuel de ${item.book?.title ?? item.name}` : '')
+  return art
+}
+
+function openItem(item: Item, a: HTMLAnchorElement, e: MouseEvent) {
+  if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return
+  e.preventDefault()
+  knownItems.set(item.id, item)
+  navigate(a.getAttribute('href')!, { fromBook: true })
+}
+
+function itemCard(item: Item): HTMLLIElement {
+  const other = item.match === 'other' && item.book
+  const title = other ? item.book!.title : item.name
+  const who = item.book?.authors.join(', ')
+  const media = item.kind === 'audio' && isMediaUrl(item.url)
+  if (media) trackMedia(item.url, item.book, false)
+  const a = el('a', { className: `card item-card ${item.kind}`, href: itemPath(item) },
+    el('div', { className: 'card-art' }, webItemArt(item),
+      el('span', { className: 'card-fab' }, icon(item.kind === 'audio' ? 'headphones' : 'book')),
+      item.duration ? el('span', { className: 'card-badge' }, formatDuration(item.duration)) : null),
+    el('strong', { className: 'title' }, media ? mediaDot(item.url) : null, title),
+    el('span', { className: 'meta' }, (other ? who : null) || item.domain),
+    item.status === 'pending'
+      ? el('span', { className: 'meta dim identifying' }, 'identification…')
+      : el('span', { className: 'meta dim' }, other ? item.domain : who ?? ''),
+  )
+  a.addEventListener('click', (e) => openItem(item, a, e))
+  return el('li', {}, a)
+}
+
+function itemSection(title: string, items: Item[], note?: string): HTMLElement | null {
+  if (!items.length) return null
+  return el('section', { className: 'item-section' },
+    el('h3', {}, title, el('span', { className: 'count' }, String(items.length))),
+    note ? el('p', { className: 'status' }, note) : null,
+    el('ul', { className: 'grid items' }, ...items.map(itemCard)))
+}
+
 function renderLinks(container: HTMLElement) {
   if (!linksState) return container.replaceChildren()
   const { kind, status, data, error } = linksState
   const title = el('h2', {}, `${kind.icon} ${kind.label}`.trim())
   if (status === 'loading') {
     return container.replaceChildren(title, el('p', { className: 'status' }, 'Recherche en cours…'),
-      el('ol', { className: 'tracklist' }, ...Array.from({ length: 4 }, () => el('li', { className: 'track skeleton-row' }))))
+      el('ul', { className: 'grid items' }, ...Array.from({ length: 6 }, () => el('li', { className: 'skeleton' }))))
   }
   if (status === 'error') return container.replaceChildren(title, el('p', { className: 'status' }, error ?? 'Erreur'))
-  const results = data!.results
+  const items = data!.items
   const ran = data!.queries.filter((q) => q.count !== null).map((q) => q.query)
-  const book = lastRender?.book ?? null
+  const by = (m: Item['match']) => items.filter((i) => i.status === 'ready' && i.match === m)
+  const pending = items.filter((i) => i.status === 'pending')
+  const audio = data!.item_kind === 'audio'
   container.replaceChildren(...[
     el('header', { className: 'section-head' }, title,
-      el('p', { className: 'status' }, (results.length ? `${results.length} résultat(s) · ` : 'Aucun résultat trouvé · ') + ran.join(' · '))),
-    results.some((r) => isMediaUrl(r.url)) ? dotLegend() : null,
-    el('ol', { className: 'tracklist' }, ...results.map((r, n) => {
-      const slot = mediaSlot(r.url, book)
-      const open = el('a', { className: 'icon-btn', href: r.url, target: '_blank', rel: 'noopener noreferrer', title: 'Ouvrir le lien' },
-        icon('external'))
-      open.setAttribute('aria-label', 'Ouvrir le lien')
-      return el('li', { className: 'track' + (slot ? ' media' : '') },
-        el('span', { className: 'track-n' }, String(n + 1)),
-        el('div', { className: 'track-main' },
-          el('div', { className: 'track-head' }, slot ? mediaDot(r.url) : null,
-            el('a', { href: r.url, target: '_blank', rel: 'noopener noreferrer', className: 'track-title' }, r.title)),
-          el('small', {}, r.domain, r.duration ? el('span', { className: 'only-narrow' }, ` · ${formatDuration(r.duration)}`) : ''),
-          r.content && el('p', { className: 'track-desc' }, r.content)),
-        el('span', { className: 'track-dur' }, r.duration ? formatDuration(r.duration) : ''),
-        el('div', { className: 'track-actions' }, slot, open))
-    })),
+      el('p', { className: 'status' }, (items.length ? `${items.length} résultat(s) · ` : 'Aucun résultat trouvé · ') + ran.join(' · '))),
+    audio && items.some((i) => isMediaUrl(i.url)) ? dotLegend() : null,
+    itemSection(audio ? 'Ce livre en audio' : 'Ce livre en ebook', by('same')),
+    itemSection('Identification en cours', pending, 'Recherche du titre et de l\'auteur dans les catalogues…'),
+    itemSection('Autres livres trouvés', by('other'), 'Ces résultats contiennent un autre livre que celui de cette page.'),
+    itemSection('Non identifiés', by('unknown')),
   ].filter((n): n is HTMLElement => !!n))
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
 async function loadLinks(book: Book, kind: LinkKind) {
-  const key = currentKey
-  const state0: LinksState = { kind, status: 'loading' }
-  linksState = state0
+  const run = {}
+  linksRun = run
+  linksState = { kind, status: 'loading' }
   if (linksContainer) renderLinks(linksContainer)
-  try {
-    const data = await getLinks(bookKey(book), kind.key, state.lang || 'fr')
-    if (currentKey !== key || linksState !== state0) return
+  let shown = ''
+  // les items à identifier le sont sur le serveur : on redemande tant qu'il en reste
+  for (let attempt = 0; attempt < 60; attempt++) {
+    let data: BookItems
+    try {
+      data = await getItems(bookKey(book), kind.key, state.lang || 'fr')
+    } catch (err) {
+      if (linksRun !== run || attempt) break // déjà des résultats : on les garde
+      const msg = err instanceof ApiError && err.status === 503
+        ? 'Recherche web indisponible (SearXNG non configuré).'
+        : 'Recherche web indisponible pour le moment.'
+      linksState = { kind, status: 'error', error: msg }
+      if (linksContainer) renderLinks(linksContainer)
+      return
+    }
+    if (linksRun !== run) return
+    for (const item of data.items) knownItems.set(item.id, item)
+    const signature = data.items.map((i) => `${i.id}:${i.status}:${i.match}:${i.book?.id ?? ''}`).join('|')
     linksState = { kind, status: 'done', data }
-    refreshServerLibrary() // états des résultats déjà préparés sur le serveur
-  } catch (err) {
-    if (currentKey !== key || linksState !== state0) return
-    const msg = err instanceof ApiError && err.status === 503
-      ? 'Recherche web indisponible (SearXNG non configuré).'
-      : 'Recherche web indisponible pour le moment.'
-    linksState = { kind, status: 'error', error: msg }
+    if (signature !== shown && linksContainer) renderLinks(linksContainer)
+    shown = signature
+    if (attempt === 0) refreshServerLibrary() // états des résultats déjà préparés sur le serveur
+    if (!data.pending) break
+    await sleep(attempt < 10 ? 1500 : 4000)
+    if (linksRun !== run) return
   }
-  if (linksContainer) renderLinks(linksContainer)
 }
 
 function row(label: string, value: Child): Node[] {
   return value ? [el('dt', {}, label), el('dd', {}, value)] : []
+}
+
+/** Synopsis et détails d'un livre (page livre, page d'un item). */
+function bookColumns(book: Book, loading: boolean): HTMLElement {
+  const links = Object.entries(book.links).map(([k, href]) =>
+    el('a', { href, target: '_blank', rel: 'noopener noreferrer' }, SOURCE_NAMES[k] ?? k))
+
+  const synopsis = book.description
+    ? el('p', { className: 'synopsis' }, book.description)
+    : el('p', { className: 'synopsis muted' }, loading ? 'Chargement du synopsis…' : 'Pas de synopsis disponible.')
+
+  return (
+    el('div', { className: 'book-columns' },
+      el('section', { className: 'book-synopsis' }, el('h2', {}, 'Synopsis'), synopsis),
+      el('aside', { className: 'details' },
+        el('h2', {}, 'Détails'),
+        el('dl', {},
+          ...row('Éditeur', book.publisher),
+          ...row('Publication', book.published_date),
+          ...row('Pages', book.page_count ? String(book.page_count) : null),
+          ...row('Langue', book.language ? LANG_NAMES[book.language] ?? book.language : null),
+          ...row('ISBN-13', book.isbn_13),
+          ...row('ISBN-10', book.isbn_10),
+          ...row('Sources', book.sources.map((s) => SOURCE_NAMES[s] ?? s).join(', ')),
+        ),
+        book.categories.length > 0 &&
+          el('ul', { className: 'tags' }, ...book.categories.map((c) => el('li', {}, c))),
+        links.length > 0 && el('p', { className: 'links' }, 'Voir sur ', ...links.flatMap((a, i) => i ? [', ', a] : [a])),
+      ))
+  )
 }
 
 function renderBook(book: Book, loading: boolean) {
@@ -767,13 +867,6 @@ function renderBook(book: Book, loading: boolean) {
     return b
   })
 
-  const links = Object.entries(book.links).map(([k, href]) =>
-    el('a', { href, target: '_blank', rel: 'noopener noreferrer' }, SOURCE_NAMES[k] ?? k))
-
-  const synopsis = book.description
-    ? el('p', { className: 'synopsis' }, book.description)
-    : el('p', { className: 'synopsis muted' }, loading ? 'Chargement du synopsis…' : 'Pas de synopsis disponible.')
-
   const year = book.published_date?.match(/\d{4}/)?.[0]
   const hero = el('header', { className: 'hero' },
     el('div', { className: 'hero-bg' }),
@@ -797,23 +890,7 @@ function renderBook(book: Book, loading: boolean) {
       el('div', { className: 'pills' }, ...linkButtons),
       el('div', { className: 'tools' }, copyBtn, shareBtn)),
     webLinks,
-    el('div', { className: 'book-columns' },
-      el('section', { className: 'book-synopsis' }, el('h2', {}, 'Synopsis'), synopsis),
-      el('aside', { className: 'details' },
-        el('h2', {}, 'Détails'),
-        el('dl', {},
-          ...row('Éditeur', book.publisher),
-          ...row('Publication', book.published_date),
-          ...row('Pages', book.page_count ? String(book.page_count) : null),
-          ...row('Langue', book.language ? LANG_NAMES[book.language] ?? book.language : null),
-          ...row('ISBN-13', book.isbn_13),
-          ...row('ISBN-10', book.isbn_10),
-          ...row('Sources', book.sources.map((s) => SOURCE_NAMES[s] ?? s).join(', ')),
-        ),
-        book.categories.length > 0 &&
-          el('ul', { className: 'tags' }, ...book.categories.map((c) => el('li', {}, c))),
-        links.length > 0 && el('p', { className: 'links' }, 'Voir sur ', ...links.flatMap((a, i) => i ? [', ', a] : [a])),
-      )),
+    bookColumns(book, loading),
     loading && el('p', { className: 'status' }, 'Mise à jour des informations…'),
   ].filter((c): c is HTMLElement => !!c)))
 }
@@ -839,6 +916,96 @@ async function showBook(key: string) {
       back.setAttribute('data-link', '')
       bookView.replaceChildren(el('div', { className: 'page-pad' }, back, el('p', { className: 'status' }, msg)))
     }
+  }
+}
+
+// --- Page d'un item : livre audio (/audio/…) ou ebook (/ebook/…) ---
+let currentItem = ''
+
+function renderItem(item: Item, book: Book | null, loading: boolean) {
+  const audio = item.kind === 'audio'
+  document.title = `${book?.title ?? item.name} — ${audio ? 'Livre audio' : 'Ebook'} — GetBook`
+  const from = history.state as { fromBook?: boolean } | null
+  const back = iconButton(icon('backArrow'), from?.fromBook ? 'Retour au livre' : 'Nouvelle recherche', 'icon-btn back')
+  back.addEventListener('click', () => (from?.fromBook ? history.back() : navigate('/')))
+
+  const title = book?.title ?? item.name
+  const subtitle = book && item.name !== book.title ? item.name : null
+  const year = book?.published_date?.match(/\d{4}/)?.[0]
+  const hero = el('header', { className: 'hero' },
+    el('div', { className: 'hero-bg' }),
+    el('div', { className: 'hero-top' }, back),
+    el('div', { className: 'hero-inner' },
+      el('div', { className: 'hero-cover' }, webItemArt({ ...item, book }, true)),
+      el('div', { className: 'hero-text' },
+        el('span', { className: 'eyebrow' }, audio ? 'Livre audio' : 'Ebook'),
+        el('h1', {}, title),
+        subtitle && el('p', { className: 'subtitle' }, subtitle),
+        el('p', { className: 'hero-meta' },
+          el('strong', {}, book?.authors.join(', ') || 'Auteur inconnu'),
+          ...[item.domain, item.duration ? formatDuration(item.duration) : null, year]
+            .filter(Boolean).map((t) => ` · ${t}`)))))
+  const art = (item.kind === 'audio' ? item.thumbnail ?? sourceThumbnail(item.url) : null) ?? book?.cover_url ?? book?.thumbnail_url
+  if (art) hero.style.setProperty('--cover', `url("${new URL(art, location.href).href.replace(/"/g, '%22')}")`)
+
+  // livre audio d'un site pris en charge : préparation et écoute ici ; sinon le site
+  const slot = audio ? mediaSlot(item.url, book) : null
+  const open = el('a', { className: 'pill' + (slot ? '' : ' accent'), href: item.url, target: '_blank', rel: 'noopener noreferrer' },
+    icon('external'), `${audio && !slot ? 'Écouter' : 'Ouvrir'} sur ${item.domain}`)
+  const bookLink = book ? el('a', { className: 'pill', href: `/livre/${encodeURIComponent(bookKey(book))}` }, icon('book'), 'Fiche du livre') : null
+  bookLink?.setAttribute('data-link', '')
+
+  const copyBtn = iconButton(icon('copy'), 'Copier le lien')
+  copyBtn.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(item.url)
+    toast('Lien copié')
+  })
+
+  itemView.replaceChildren(...([
+    hero,
+    el('div', { className: 'actions-bar' },
+      el('div', { className: 'pills' }, slot, open, bookLink),
+      el('div', { className: 'tools' }, copyBtn)),
+    el('section', { className: 'item-source' },
+      el('h2', {}, 'Source'),
+      el('p', {}, el('a', { href: item.url, target: '_blank', rel: 'noopener noreferrer' }, item.title)),
+      item.content && el('p', { className: 'track-desc' }, item.content),
+      !book && item.status === 'ready' &&
+        el('p', { className: 'status' }, 'Livre non identifié : aucun livre des catalogues ne correspond à ce titre.'),
+      item.status === 'pending' && el('p', { className: 'status' }, 'Identification du livre en cours…')),
+    book ? bookColumns(book, loading) : null,
+  ].filter((c): c is HTMLElement => !!c)))
+}
+
+async function showItem(id: string) {
+  currentItem = id
+  const known = knownItems.get(id)
+  if (known) renderItem(known, known.book, !!known.book && !known.book.description)
+  else itemView.replaceChildren(el('p', { className: 'status page-pad' }, 'Chargement…'))
+  let item: Item
+  try {
+    item = await getItem(id)
+  } catch (err) {
+    if (currentItem !== id || known) return
+    const msg = err instanceof ApiError && err.status === 404 ? 'Résultat introuvable.' : 'Impossible de charger ce résultat.'
+    const back = el('a', { className: 'back-link', href: '/' }, '← Nouvelle recherche')
+    back.setAttribute('data-link', '')
+    return itemView.replaceChildren(el('div', { className: 'page-pad' }, back, el('p', { className: 'status' }, msg)))
+  }
+  if (currentItem !== id) return
+  knownItems.set(id, { ...known, ...item, match: known?.match ?? item.match })
+  if (!item.book) return renderItem(item, null, false)
+  // fiche complète du livre (synopsis…), comme sur la page livre
+  const key = bookKey(item.book)
+  const stored = recallBook(key) ?? item.book
+  renderItem(item, stored, !stored.description)
+  try {
+    const full = await getBook(key, state.lang || 'fr')
+    if (currentItem !== id) return
+    rememberBook(full)
+    renderItem(item, full, false)
+  } catch {
+    if (currentItem === id) renderItem(item, stored, false)
   }
 }
 

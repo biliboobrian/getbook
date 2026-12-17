@@ -17,7 +17,11 @@ Les résultats sont fusionnés et dédoublonnés par ISBN et par titre + auteur,
 
 ## Ebook et livre audio (SearXNG)
 
-Sur la page d'un livre, les boutons **Ebook** et **Audiobook** lancent une recherche web via une instance **SearXNG** privée, intégrée à l'image Docker (lancée dans le conteneur sur `127.0.0.1:8888`, non exposée) : titre + auteur + « ebook epub » ou « livre audio ». Les liens trouvés (librairies, plateformes de livres audio, bibliothèques…) s'affichent sous la fiche et sont mis en cache 3 jours.
+Sur la page d'un livre, les boutons **Ebook** et **Audiobook** lancent une recherche web via une instance **SearXNG** privée, intégrée à l'image Docker (lancée dans le conteneur sur `127.0.0.1:8888`, non exposée) : titre + auteur + « ebook epub » ou « livre audio ». Les liens trouvés (librairies, plateformes de livres audio, bibliothèques…) sont mis en cache 3 jours et s'affichent sous la fiche en **cartes**, comme les résultats de recherche.
+
+Chaque résultat devient un **item** enregistré en base : *audio* (livre audio) ou *texte* (ebook) selon le type de recherche. Le serveur l'identifie : le titre web est nettoyé (« Livre audio », « YouTube », « Partie 1 »…), comparé au livre de la page, et sinon cherché dans les catalogues (titre + auteur). Les cartes sont rangées en trois sections : **ce livre**, **autres livres trouvés** (même auteur, même série… avec leur vraie jaquette) et **non identifiés**. L'identification se fait en tâche de fond : les cartes se complètent en quelques secondes.
+
+Une carte ouvre la page de l'item : `/audio/…` pour un livre audio (préparation et écoute du fichier, lien vers le site) ou `/ebook/…` pour un ebook (lien vers la librairie), avec le synopsis et les détails du livre identifié.
 
 ## Téléchargement des liens vidéo / audio (yt-dlp)
 
@@ -57,7 +61,7 @@ L'administration (ouverte aux comptes administrateurs, ou avec `ADMIN_PASSWORD`)
 
 **Licences** (section *Téléchargements*) : la licence déclarée par la source est reconnue (domaine public, CC0, CC BY, CC BY-SA, CC BY-ND, CC BY-NC, CC BY-NC-SA, CC BY-NC-ND, Licence Art Libre ; toutes reconnues par défaut) et affichée à côté du bouton ⬇ Télécharger, sans condition. Une option **Ne proposer le téléchargement que pour les licences acceptées** (décochée par défaut) permet de restreindre le bouton aux licences cochées. Des **synonymes** servent à reconnaître une licence libre écrite autrement par une source, et d'autres licences libres (GNU FDL, Licence Ouverte…) peuvent être **ajoutées** : un nom et les textes qui les désignent dans la licence déclarée par la source. La page liste aussi les **licences rencontrées** dans les liens vérifiés et le verdict de chacune. Un changement s'applique aussitôt, y compris aux liens déjà vérifiés. Les licences non libres (tous droits réservés, licence standard YouTube) ne sont jamais reconnues comme licences libres.
 
-Les types Ebook et Audiobook sont créés par défaut. Modifier un type invalide son cache. Sans `ADMIN_PASSWORD`, seuls les comptes administrateurs y ont accès.
+Chaque type indique aussi le genre des items créés (livre audio ou texte). Les types Ebook et Audiobook sont créés par défaut. Modifier un type invalide son cache. Sans `ADMIN_PASSWORD`, seuls les comptes administrateurs y ont accès.
 
 Les moteurs de bibliothèques pirates de SearXNG sont désactivés (`searxng/settings.yml`) et les sites de téléchargement illégal connus sont écartés des résultats.
 
@@ -126,6 +130,8 @@ La PWA n'est installable qu'en **HTTPS** (ou sur `localhost`) : à mettre derri�
 | GET | `/api/openlibrary/works/{OLxxxW}/description` | synopsis Open Library d'une œuvre |
 | GET | `/api/link-kinds` | types de recherche web actifs (boutons de la page livre) |
 | GET | `/api/books/{id}/links/{type}` | liens web du type (`ebook`, `audiobook`…) via SearXNG |
+| GET | `/api/books/{id}/items/{type}` | mêmes résultats en items identifiés (`match` : `same`, `other`, `unknown`) ; redemander tant que `pending` > 0 |
+| GET | `/api/items/{id}` | un item (audio ou texte) et le livre qu'il contient |
 | POST | `/api/auth/login` · `/api/auth/logout` | connexion `{login, password}` (cookie de session) · déconnexion |
 | GET | `/api/auth/me` | compte connecté (401 sans session) |
 | GET | `/api/auth/invites/{jeton}` | lien d'invitation encore valable ? `{valid, admin}` |

@@ -166,10 +166,13 @@ export function recentBooks(limit = 12): Book[] {
 }
 
 // --- Liens web (ebook, livre audio…) via SearXNG, types configurés dans /admin ---
+export type ItemKind = 'audio' | 'text'
+
 export interface LinkKind {
   key: string
   label: string
   icon: string
+  item_kind?: ItemKind
 }
 
 export interface WebLink {
@@ -180,6 +183,7 @@ export interface WebLink {
   query: number
   preferred: boolean
   duration: number | null
+  thumbnail?: string | null
 }
 
 export interface QueryRun {
@@ -219,6 +223,46 @@ export async function fetchLinkKinds(): Promise<LinkKind[]> {
 
 export function getLinks(id: string, kind: string, lang: string): Promise<WebLinks> {
   return get(`/api/books/${encodeURIComponent(id)}/links/${encodeURIComponent(kind)}?${new URLSearchParams({ lang })}`)
+}
+
+// --- Items : résultats web enregistrés et rattachés au livre qu'ils contiennent ---
+export interface Item {
+  id: string
+  kind: ItemKind
+  url: string
+  profile: string
+  title: string // titre de la page web
+  name: string // titre nettoyé
+  domain: string
+  content: string | null
+  duration: number | null
+  thumbnail: string | null
+  status: 'pending' | 'ready'
+  match: 'same' | 'other' | 'unknown' | null // par rapport au livre de la page
+  book: Book | null
+}
+
+export interface BookItems {
+  kind: string
+  label: string
+  item_kind: ItemKind
+  queries: QueryRun[]
+  too_short: number
+  pending: number
+  items: Item[]
+}
+
+export function getItems(id: string, kind: string, lang: string): Promise<BookItems> {
+  return get(`/api/books/${encodeURIComponent(id)}/items/${encodeURIComponent(kind)}?${new URLSearchParams({ lang })}`)
+}
+
+export function getItem(id: string): Promise<Item> {
+  return get(`/api/items/${encodeURIComponent(id)}`)
+}
+
+/** Adresse de la page détail : /audio/… (livre audio) ou /ebook/… (texte). */
+export function itemPath(item: Pick<Item, 'id' | 'kind'>): string {
+  return `/${item.kind === 'audio' ? 'audio' : 'ebook'}/${item.id}`
 }
 
 /** 725 → « 12 h 05 », 45 → « 45 min » */
