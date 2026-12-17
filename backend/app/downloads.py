@@ -442,6 +442,42 @@ class Downloader:
         await self.db.run(lambda: self.db.conn.execute(
             "UPDATE downloads SET accessed_at = ? WHERE id = ?", (time.time(), jid)))
 
+    async def delete(self, jid: str) -> bool:
+        """Supprime un livre audio (fichiers et entrée) ; refusé pendant sa préparation."""
+        job = self.jobs.get(jid)
+        if job and job.status in ("queued", "running"):
+            raise RuntimeError("Préparation en cours : attendez qu'elle se termine")
+        found = await self.db.run(lambda: self.db.conn.execute(
+            "DELETE FROM downloads WHERE id = ?", (jid,)).rowcount > 0)
+        target = self.dir / jid
+        found = found or target.is_dir()
+        await asyncio.to_thread(shutil.rmtree, target, True)
+        self.jobs.pop(jid, None)
+        return found
+
+    def disk_usage(self) -> dict[str, int]:
+        """Place occupée sur le disque par chaque livre audio (fichiers partiels compris)."""
+        usage: dict[str, int] = {}
+        for d in self.dir.iterdir():
+            if d.is_dir() and not d.name.startswith("."):
+                usage[d.name] = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+        return usage
+
+    async def stored(self) -> list[tuple[DownloadJob, float, int]]:
+        """Tous les livres audio connus, avec dernière demande et place sur le disque."""
+        rows = await self.db.run(lambda: self.db.conn.execute(
+            "SELECT data, accessed_at FROM downloads ORDER BY accessed_at DESC").fetchall())
+        usage = await asyncio.to_thread(self.disk_usage)
+        out = []
+        for data, accessed in rows:
+            job = DownloadJob.model_validate_json(data)
+            job = self.jobs.get(job.id, job)
+            size = usage.pop(job.id, 0)
+            if job.status == "done" and not size:
+                job.status, job.error = "error", "fichier absent du disque"
+            out.append((job, accessed, size))
+        return out
+
     async def prune(self) -> None:
         """Supprime les fichiers trop anciens, puis les moins récemment demandés au-delà
         de la place allouée."""

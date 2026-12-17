@@ -137,6 +137,19 @@ input[type=checkbox] { accent-color: var(--accent); width: 1.1rem; height: 1.1re
 .invite-row.expired { opacity: 0.55; }
 .invite-new { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; }
 
+/* --- Livres audio --- */
+.audio-row { display: flex; gap: 0.5rem 1rem; align-items: center; justify-content: space-between; padding: 0.8rem 0; border-top: 1px solid var(--line); }
+.audio-row:first-child { border-top: none; padding-top: 0.2rem; }
+.audio-row > div { min-width: 0; }
+.audio-row strong { overflow-wrap: anywhere; }
+.audio-row a { color: var(--accent); }
+.audio-row .user-meta.error { color: var(--danger); }
+.audio-row.partial strong { color: var(--muted); }
+.space { margin: 0 0 0.6rem; color: var(--muted); }
+.space strong { color: var(--fg); font-size: 1.15rem; }
+.panel .progress { display: block; height: 8px; border-radius: 99px; background: var(--surface-2); overflow: hidden; }
+.panel .progress > span { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
+
 /* ============ Mobile / petite tablette : navigation en haut ============ */
 @media (max-width: 859px) {
   .admin-app { grid-template-columns: 1fr; }
@@ -156,6 +169,7 @@ input[type=checkbox] { accent-color: var(--accent); width: 1.1rem; height: 1.1re
   .user-row { grid-template-columns: auto minmax(0, 1fr); }
   .user-actions { grid-column: 1 / -1; justify-content: flex-start; }
   .user-form { grid-column: 1 / -1; }
+  .audio-row { flex-wrap: wrap; }
   .field.checkbox { padding-top: 0.25rem; }
 }
 .field.checkbox.flush { padding-top: 0; margin-bottom: 0.25rem; }

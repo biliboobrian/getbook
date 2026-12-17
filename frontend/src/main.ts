@@ -5,14 +5,15 @@ import {
   startDownload, type DownloadJob, type MediaCheck,
   ApiError, bookKey, cachedLinkKinds, fetchLinkKinds, getBook, getLinks, recallBook, recentBooks, rememberBook,
   searchBooks, type Book, type LinkKind, type WebLinks,
-  currentUser, onUnauthorized, type User,
+  currentUser, deleteAudio, onUnauthorized, type User,
 } from './api'
 import { renderAccount, showLogin, showRegister } from './account'
 import { icon, type IconName } from './icons'
 import {
-  addToLibrary, itemArt, libraryItems, listened, onLibraryChange, syncLibrary, type LibraryBook, type LibraryItem,
+  addToLibrary, itemArt, libraryItems, listened, onLibraryChange, removeFromLibrary, syncLibrary, type LibraryBook,
+  type LibraryItem,
 } from './library'
-import { currentId, isPlaying, mountPlayer, onPlayerChange, playItem } from './player'
+import { currentId, isPlaying, mountPlayer, onPlayerChange, playItem, stopItem } from './player'
 import { artwork, clock, el, iconButton, toast, type Child } from './ui'
 
 registerSW({ immediate: true })
@@ -339,6 +340,27 @@ function libraryRow(item: LibraryItem, n: number): HTMLElement {
   const save = el('a', { className: 'icon-btn', href: downloadFileUrl(item.id), download: item.filename, title: 'Enregistrer le fichier' },
     icon('save'))
   save.setAttribute('aria-label', 'Enregistrer le fichier')
+  // administrateurs : suppression du fichier sur le serveur (pour tous les comptes)
+  const remove = user?.is_admin ? iconButton(icon('trash'), 'Supprimer du serveur', 'icon-btn danger') : null
+  remove?.addEventListener('click', async () => {
+    const name = item.book?.title ?? item.title
+    if (!confirm(`Supprimer « ${name} » du serveur ? Le fichier audio disparaîtra de la bibliothèque de tous les comptes.`)) return
+    remove.disabled = true
+    try {
+      await deleteAudio(item.id)
+    } catch (err) {
+      remove.disabled = false
+      if (!(err instanceof ApiError && err.status === 404)) return toast(err instanceof Error ? err.message : 'Suppression impossible')
+    }
+    stopItem(item.id)
+    if (item.url) {
+      serverJobs.delete(item.url)
+      media.delete(item.url)
+    }
+    removeFromLibrary(item.id)
+    toast(`« ${name} » supprimé du serveur`)
+    renderLibrary()
+  })
   const part = listened(item)
   const chapters = item.tracks && item.tracks.length > 1 ? `${item.tracks.length} chapitres` : null
   const pos = item.position && !item.finished && (item.position.time > 0 || item.position.track > 0)
@@ -360,7 +382,7 @@ function libraryRow(item: LibraryItem, n: number): HTMLElement {
       el('div', { className: 'track-progress' }, progressBar(part),
         el('small', {}, item.finished ? 'terminé' : pos ? `reprise à ${pos}` : 'pas encore écouté'))),
     el('span', { className: 'track-dur' }, [chapters, item.size ? formatSize(item.size) : null].filter(Boolean).join(' · ')),
-    el('div', { className: 'track-actions' }, play, save))
+    el('div', { className: 'track-actions' }, play, save, remove))
   li.addEventListener('click', (e) => {
     const hit = (e.target as HTMLElement).closest('button, a')
     if (hit && hit !== titleLink) return // bouton lecture, enregistrer : leur propre action

@@ -1,6 +1,6 @@
 import './style.css'
 import './admin.css'
-import { formatDuration, type Book, type WebLinks } from './api'
+import { formatDuration, formatSize, type Book, type DownloadJob, type WebLinks } from './api'
 import { icon, type IconName } from './icons'
 import { el, type Child } from './ui'
 
@@ -64,6 +64,12 @@ interface UserInfo {
   sessions: number
 }
 
+interface StoredAudios {
+  items: { job: DownloadJob; accessed_at: number; disk_bytes: number }[]
+  total_bytes: number
+  max_bytes: number
+}
+
 interface AdminInvite {
   id: string
   created_by: string | null
@@ -90,6 +96,8 @@ const editor = $<HTMLElement>('#editor')
 const newBtn = $<HTMLButtonElement>('#new-profile')
 const usersBtn = $<HTMLButtonElement>('#users-btn')
 const usersSummary = $<HTMLElement>('#users-summary')
+const audioBtn = $<HTMLButtonElement>('#audio-btn')
+const audioSummary = $<HTMLElement>('#audio-summary')
 const licensesBtn = $<HTMLButtonElement>('#licenses-btn')
 const licensesSummary = $<HTMLElement>('#licenses-summary')
 
@@ -165,9 +173,11 @@ let profiles: LinkProfile[] = []
 let licenses: LicensesAdmin = { licenses: [], seen: [], require_license: false }
 let users: UserInfo[] = []
 let invites: AdminInvite[] = []
+let audios: StoredAudios = { items: [], total_bytes: 0, max_bytes: 0 }
 // pseudo-sélections : pages hors types de recherche (impossibles comme clé de type)
 const LICENSES_PAGE = '@licenses'
 const USERS_PAGE = '@users'
+const AUDIO_PAGE = '@audio'
 // page affichée ('' = nouveau type), gardée au rechargement de la page
 const SELECTED_KEY = 'getbook:admin-selected'
 let selected: string | null = sessionStorage.getItem(SELECTED_KEY)
@@ -179,9 +189,9 @@ const EMPTY: LinkProfile = {
 }
 
 async function start() {
-  ;[info, profiles, licenses, users, invites] = await Promise.all([
+  ;[info, profiles, licenses, users, invites, audios] = await Promise.all([
     api<AdminInfo>('GET', '/info'), api<LinkProfile[]>('GET', '/profiles'), api<LicensesAdmin>('GET', '/licenses'),
-    api<UserInfo[]>('GET', '/users'), api<AdminInvite[]>('GET', '/invites')])
+    api<UserInfo[]>('GET', '/users'), api<AdminInvite[]>('GET', '/invites'), api<StoredAudios>('GET', '/downloads')])
   loginView.hidden = true
   adminView.hidden = false
   logoutBtn.hidden = !sessionStorage.getItem(TOKEN_KEY) // connexion par compte : déconnexion dans l'app
@@ -206,11 +216,17 @@ function select(page: string) {
 
 newBtn.addEventListener('click', () => select(''))
 usersBtn.addEventListener('click', () => select(USERS_PAGE))
+audioBtn.addEventListener('click', async () => {
+  audios = await api<StoredAudios>('GET', '/downloads').catch(() => audios)
+  select(AUDIO_PAGE)
+})
 licensesBtn.addEventListener('click', () => select(LICENSES_PAGE))
 
 function renderList() {
   usersBtn.className = selected === USERS_PAGE ? 'active' : ''
   usersSummary.textContent = `${users.length} compte(s)`
+  audioBtn.className = selected === AUDIO_PAGE ? 'active' : ''
+  audioSummary.textContent = `${audios.items.filter((i) => i.job.status === 'done').length} livre(s) · ${formatSize(audios.total_bytes)}`
   licensesBtn.className = selected === LICENSES_PAGE ? 'active' : ''
   const on = licenses.licenses.filter((l) => l.enabled).length
   licensesSummary.textContent = licenses.require_license
@@ -392,6 +408,64 @@ function usersPanel(): HTMLElement {
     el('section', { className: 'panel' }, el('h2', {}, 'Invitations'), inviteList))
 }
 
+// ---------- Livres audio du serveur ----------
+function audioPanel(): HTMLElement {
+  const status = el('p', { className: 'status', role: 'status' })
+  const used = audios.max_bytes ? Math.min(1, audios.total_bytes / audios.max_bytes) : 0
+  const bar = el('span', { className: 'progress' }, el('span'))
+  ;(bar.firstElementChild as HTMLElement).style.width = `${Math.round(used * 100)}%`
+
+  const row = (i: StoredAudios['items'][number]): HTMLElement => {
+    const j = i.job
+    const title = j.book?.title ?? j.title ?? j.filename ?? j.url
+    const state = j.status === 'done' ? null
+      : j.status === 'error' ? `échec : ${j.error ?? 'inconnu'}`
+        : `en préparation${j.progress != null ? ` (${Math.round(j.progress * 100)} %)` : ''}`
+    const del = el('button', { type: 'button', className: 'ghost danger small', disabled: j.status === 'queued' || j.status === 'running' },
+      icon('trash'), 'Supprimer')
+    del.addEventListener('click', async () => {
+      if (!confirm(`Supprimer « ${title} » du serveur ? Le fichier audio disparaîtra de la bibliothèque de tous les comptes.`)) return
+      try {
+        await api('DELETE', `/downloads/${j.id}`)
+        audios = await api<StoredAudios>('GET', '/downloads')
+        renderList()
+        renderEditor()
+        flash(`« ${title} » supprimé (${formatSize(i.disk_bytes)} libérés).`)
+      } catch (err) {
+        status.textContent = err instanceof Error ? err.message : String(err)
+        status.className = 'status error'
+      }
+    })
+    const link = el('a', { href: j.url, target: '_blank', rel: 'noopener noreferrer' }, new URL(j.url).hostname.replace(/^www\./, ''))
+    return el('li', { className: 'audio-row' + (j.status === 'done' ? '' : ' partial') },
+      el('div', {},
+        el('strong', {}, title),
+        el('span', { className: 'user-meta' }, ...[j.book && j.title ? `${j.title} · ` : '', link,
+          ` · ${i.disk_bytes ? formatSize(i.disk_bytes) : 'aucun fichier'} · écouté ou demandé ${ago(i.accessed_at)}`]),
+        state ? el('span', { className: 'user-meta error' }, state) : null),
+      del)
+  }
+
+  const done = audios.items.filter((i) => i.job.status === 'done')
+  const others = audios.items.filter((i) => i.job.status !== 'done')
+  document.title = 'Livres audio — Administration GetBook'
+  return el('div', {},
+    pageHead('Livres audio', 'Fichiers audio préparés sur le serveur, communs à tous les comptes. Une suppression retire le livre de la bibliothèque de tout le monde ; il peut être préparé à nouveau depuis la page du livre.'),
+    el('section', { className: 'panel' },
+      el('h2', {}, 'Place utilisée'),
+      el('p', { className: 'space' }, el('strong', {}, formatSize(audios.total_bytes)),
+        audios.max_bytes ? ` sur ${formatSize(audios.max_bytes)} — au-delà, les livres les moins récemment écoutés sont supprimés automatiquement.` : ''),
+      bar),
+    status,
+    el('section', { className: 'panel' },
+      el('h2', {}, `Dans la bibliothèque (${done.length})`),
+      done.length ? el('ul', { className: 'user-list' }, ...done.map(row)) : el('p', { className: 'muted' }, 'Aucun livre audio.')),
+    others.length ? el('section', { className: 'panel' },
+      el('h2', {}, `Préparations en cours ou échouées (${others.length})`),
+      el('p', { className: 'hint' }, 'Hors bibliothèque. Supprimer une entrée libère ses fichiers partiels et la retire de cette liste.'),
+      el('ul', { className: 'user-list' }, ...others.map(row))) : null)
+}
+
 // ---------- Éditeur ----------
 function field(label: string, input: HTMLElement, hint?: string): HTMLElement {
   return el('label', { className: 'field' }, el('span', {}, label), input, hint && el('small', {}, hint))
@@ -399,6 +473,7 @@ function field(label: string, input: HTMLElement, hint?: string): HTMLElement {
 
 function renderEditor() {
   if (selected === USERS_PAGE) return editor.replaceChildren(usersPanel())
+  if (selected === AUDIO_PAGE) return editor.replaceChildren(audioPanel())
   if (selected === LICENSES_PAGE) return editor.replaceChildren(licensesPanel())
   const isNew = selected === ''
   const p: LinkProfile = structuredClone(isNew ? EMPTY : profiles.find((x) => x.key === selected) ?? EMPTY)

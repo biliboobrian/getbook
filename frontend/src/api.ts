@@ -104,6 +104,11 @@ export function register(token: string, login: string, password: string, passwor
   return send('POST', '/api/auth/register', { token, login, password, password_confirm: passwordConfirm }, true)
 }
 
+/** Supprime un livre audio du serveur, pour tous les comptes (administrateurs). */
+export function deleteAudio(id: string): Promise<void> {
+  return send('DELETE', `/api/admin/downloads/${id}`)
+}
+
 export function createInvite(): Promise<NewInvite> {
   return send('POST', '/api/invites')
 }
@@ -328,6 +333,7 @@ export function trackUrl(id: string, index: number): string {
 }
 
 export function formatSize(bytes: number): string {
+  if (bytes <= 0) return '0 Mo'
   return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} Go` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} Mo`
 }
 

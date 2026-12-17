@@ -76,6 +76,7 @@ button:disabled { opacity: 0.35; cursor: default; }
   background: transparent; color: var(--muted); text-decoration: none;
 }
 .icon-btn:hover:not(:disabled) { color: var(--fg); background: var(--hover); }
+.icon-btn.danger:hover:not(:disabled) { color: var(--danger); }
 .icon-btn.round.accent, .icon-btn.accent { background: var(--accent); color: var(--accent-fg); }
 .icon-btn.round.accent:hover { background: var(--accent-hover); color: var(--accent-fg); transform: scale(1.05); }
 .icon-btn.active { color: var(--accent); }

@@ -1223,6 +1223,9 @@ def test_api_requires_session(client):
 
 def test_first_account_with_admin_setup_token(client):
     c = client(signed_in=False)
+    assert c.portal.call(app.state.accounts.setup, "court")  # ADMIN_SETUP_TOKEN court accepté
+    assert _register(c, "court", "Premier").status_code == 200
+    c.portal.call(app.state.accounts.clear)
     assert c.portal.call(app.state.accounts.setup, "jeton-de-depart")
     assert c.get("/api/auth/invites/jeton-de-depart").json() == {"valid": True, "admin": True}
     assert c.get("/api/auth/invites/autre-jeton-faux").json()["valid"] is False
@@ -1349,3 +1352,29 @@ def test_admin_revokes_invite(client):
     assert c.delete(f"/api/admin/invites/{pending['id']}").status_code == 204
     assert c.get(f"/api/auth/invites/{inv['token']}").json()["valid"] is False
     assert c.delete(f"/api/admin/invites/{pending['id']}").status_code == 404
+
+
+def test_admin_deletes_audio(client, monkeypatch):
+    c = client()  # membre
+    fake_ytdlp(monkeypatch, {"license": "Creative Commons Attribution license (reuse allowed)"})
+    a = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=a"}).json()
+    b = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=b"}).json()
+    wait_done(c, a["id"]), wait_done(c, b["id"])
+    assert c.delete(f"/api/admin/downloads/{a['id']}").status_code == 403  # réservé aux admins
+
+    admin = TestClient(app)
+    assert _register(admin, c.post("/api/invites").json()["token"], "chef").status_code == 200
+    app.state.db.conn.execute("UPDATE users SET is_admin = 1 WHERE login = 'chef'")
+    app.state.accounts._cache.clear()
+    listed = admin.get("/api/admin/downloads").json()
+    assert {i["job"]["id"] for i in listed["items"]} == {a["id"], b["id"]}
+    assert listed["total_bytes"] > 0 and all(i["disk_bytes"] > 0 for i in listed["items"])
+    assert admin.delete(f"/api/admin/downloads/{a['id']}").status_code == 204
+    assert not (app.state.downloads.dir / a["id"]).exists()
+    # disparu de la bibliothèque commune et du serveur
+    assert [j["id"] for j in c.get("/api/downloads").json()] == [b["id"]]
+    assert c.get(f"/api/downloads/{a['id']}/file").status_code == 404
+    assert admin.delete(f"/api/admin/downloads/{a['id']}").status_code == 404
+    # le même lien peut être préparé à nouveau
+    again = c.post("/api/downloads", json={"url": "https://www.youtube.com/watch?v=a"}).json()
+    assert wait_done(c, again["id"])["status"] == "done"

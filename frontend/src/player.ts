@@ -88,6 +88,22 @@ export function isPlaying(): boolean {
   return !!item && !audio.paused
 }
 
+/** Ferme le lecteur s'il joue ce livre (livre supprimé du serveur). */
+export function stopItem(id: string): void {
+  if (item?.id !== id) return
+  item = null
+  tracks = []
+  loads++ // ignore le chargement en cours
+  audio.pause()
+  audio.removeAttribute('src')
+  audio.load()
+  root.hidden = true
+  document.body.classList.remove('player-open')
+  queue.hidden = true
+  if ('mediaSession' in navigator) navigator.mediaSession.metadata = null
+  changed()
+}
+
 // ---------- lecture ----------
 /** Écoute un élément de la bibliothèque : à la position donnée, sinon là où on s'était arrêté. */
 export async function playItem(target: LibraryItem, track?: number, time?: number): Promise<void> {

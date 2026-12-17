@@ -92,7 +92,7 @@ class Credentials(BaseModel):
 
 
 class Registration(BaseModel):
-    token: str = Field(min_length=10, max_length=100)
+    token: str = Field(min_length=1, max_length=100)
     login: str
     password: str = Field(min_length=8, max_length=128)
     password_confirm: str = Field(max_length=128)

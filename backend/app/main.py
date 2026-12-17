@@ -393,6 +393,38 @@ async def admin_delete_user(request: Request, uid: int) -> Response:
     return Response(status_code=204)
 
 
+# --- livres audio du serveur ---
+class StoredAudio(BaseModel):
+    job: DownloadJob
+    accessed_at: float  # dernière écoute ou demande
+    disk_bytes: int  # place occupée (fichiers partiels compris)
+
+
+class StoredAudios(BaseModel):
+    items: list[StoredAudio]
+    total_bytes: int
+    max_bytes: int
+
+
+@admin.get("/downloads", response_model=StoredAudios)
+async def admin_downloads(request: Request) -> StoredAudios:
+    downloader: Downloader = request.app.state.downloads
+    items = [StoredAudio(job=j, accessed_at=a, disk_bytes=b) for j, a, b in await downloader.stored()]
+    return StoredAudios(items=items, total_bytes=sum(i.disk_bytes for i in items), max_bytes=downloader.max_total)
+
+
+@admin.delete("/downloads/{jid}", status_code=204)
+async def admin_delete_download(request: Request, jid: Annotated[str, PathParam(pattern=r"^[0-9a-f]{20}$")]) -> Response:
+    """Supprime un livre audio du serveur (pour tous les comptes)."""
+    try:
+        found = await request.app.state.downloads.delete(jid)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if not found:
+        raise HTTPException(status_code=404, detail="Livre audio inconnu")
+    return Response(status_code=204)
+
+
 class InviteRequest(BaseModel):
     admin: bool = False
 
