@@ -170,6 +170,7 @@ Si une source tombe, l'autre répond quand même (`errors` dans la réponse).
 | `DOWNLOADS_MAX_GB` | `10` | Place disque maximale des fichiers téléchargés |
 | `DOWNLOADS_KEEP_DAYS` | `30` | Durée de conservation après la dernière demande |
 | `DOWNLOAD_MAX_FILE_MB` | `2048` | Taille maximale d'un fichier |
+| `DOWNLOADS_CONCURRENT` | `3` | Nombre de livres audio préparés en même temps (1 à 10) ; les suivants attendent leur tour |
 | `SEARCH_TTL` | `86400` | Validité d'une recherche en cache (s) |
 | `PARTIAL_SEARCH_TTL` | `600` | Idem quand une source était en panne (s) |
 | `BOOK_TTL` | `604800` | Validité d'une page livre complète (s) |

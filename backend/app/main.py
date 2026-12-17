@@ -52,7 +52,8 @@ async def lifespan(app: FastAPI):
     app.state.items = ItemStore(app.state.db, catalog)
     app.state.downloads = Downloader(
         app.state.db, data / "downloads", max_bytes=settings.download_max_file_mb * 1024 * 1024,
-        max_total=int(settings.downloads_max_gb * 1024 ** 3), keep=settings.downloads_keep_days * 24 * 3600)
+        max_total=int(settings.downloads_max_gb * 1024 ** 3), keep=settings.downloads_keep_days * 24 * 3600,
+        concurrent=settings.downloads_concurrent)
     await app.state.downloads.prune()
     await app.state.downloads.analyse_missing()
     await app.state.downloads.probe_missing()  # format des fichiers déjà présents (en tâche de fond)  # chapitres des livres déjà présents (en tâche de fond)

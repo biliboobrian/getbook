@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 
@@ -20,6 +21,7 @@ class Settings(BaseSettings):
     download_max_file_mb: int = 2048  # par fichier
     downloads_max_gb: float = 10.0  # place totale ; les moins récemment demandés sont supprimés
     downloads_keep_days: int = 30
+    downloads_concurrent: int = Field(default=3, ge=1, le=10)  # préparations simultanées
     # Cache serveur (SQLite + jaquettes WebP) : dossier persistant
     data_dir: str = "data"
     search_ttl: int = 24 * 3600  # recherche valide (toutes les sources ont répondu)

@@ -978,6 +978,38 @@ def test_download_creative_commons(client, monkeypatch):
     assert c.post("/api/downloads", json={"url": url}).json()["status"] == "done"  # déjà prêt
 
 
+def test_downloads_run_in_parallel(client, monkeypatch):
+    """Plusieurs livres audio se préparent en même temps (DOWNLOADS_CONCURRENT, 3 par défaut),
+    les suivants attendent leur tour."""
+    import threading
+    from app import downloads
+    c = client()
+    fake_ytdlp(monkeypatch, {"license": None})
+    lock, running, peak, release = threading.Lock(), [0], [0], threading.Event()
+
+    def fetch(url, target, cache_dir, max_bytes, on_progress):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        release.wait(5)
+        (target / "Titre.opus").write_bytes(b"audio")
+        with lock:
+            running[0] -= 1
+
+    monkeypatch.setattr(downloads, "fetch", fetch)
+    jobs = [c.post("/api/downloads", json={"url": f"https://www.youtube.com/watch?v=p{i}"}).json()
+            for i in range(4)]
+    for _ in range(100):
+        statuses = [c.get(f"/api/downloads/{j['id']}").json()["status"] for j in jobs]
+        if statuses.count("running") == 3:
+            break
+        time.sleep(0.05)
+    assert sorted(statuses) == ["queued", "running", "running", "running"]
+    release.set()
+    assert all(wait_done(c, j["id"])["status"] == "done" for j in jobs)
+    assert peak[0] == 3
+
+
 def test_download_redone_in_current_format(client, monkeypatch):
     """Un fichier préparé dans un ancien format (ex. MP3) est refait en AAC à la demande suivante."""
     from app.downloads import job_id
