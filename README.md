@@ -169,15 +169,18 @@ npm run dev                                      # http://localhost:5173, /api p
 
 ## CI : image Docker Hub
 
-Le workflow [.github/workflows/docker.yml](.github/workflows/docker.yml) lance les tests, puis construit l'image (amd64 + arm64) et la pousse sous `<DOCKERHUB_USERNAME>/getbook` :
+Le workflow [.github/workflows/docker.yml](.github/workflows/docker.yml) lance les tests à chaque push et pull request. L'image (amd64 + arm64) n'est construite et poussée sous `<DOCKERHUB_USERNAME>/getbook` que sur un tag :
 
-- push sur `main` → `latest` et `sha-xxxxxxx`
-- tag `v1.2.3` → `1.2.3` et `1.2`
-- pull request → tests + build, sans push
+- push sur `main`, pull request → tests seulement
+- tag `v1.2.3` → `1.2.3`, `1.2`, `1`, `v1.2.3`, `latest` et `sha-xxxxxxx`
+- autre tag (ex. `beta`) → `beta`, `latest` et `sha-xxxxxxx`
+- lancement manuel (*Actions → CI → Run workflow*) → tests + image
 
-À configurer dans *Settings → Secrets and variables → Actions* :
+Pour publier une version : `git tag v1.0.0 && git push origin v1.0.0`.
+
+À configurer dans *Settings → Secrets and variables → Actions → Secrets* (sans eux, l'image est construite mais pas publiée) :
 
 | Type | Nom | Valeur |
 |---|---|---|
-| Variable | `DOCKERHUB_USERNAME` | nom d'utilisateur Docker Hub |
+| Secret | `DOCKERHUB_USERNAME` | nom d'utilisateur Docker Hub |
 | Secret | `DOCKERHUB_TOKEN` | access token Docker Hub (Read & Write) |
